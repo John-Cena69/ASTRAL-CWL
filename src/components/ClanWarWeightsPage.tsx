@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Clock3,
@@ -13,6 +13,9 @@ import {
 } from 'lucide-react';
 import { supabase } from '@/supabaseClient';
 import type { ClanWarWeight } from '@/types';
+import { commitIfChanged, useLiveRefresh } from '@/hooks/useLiveRefresh';
+import { LiveRefreshButton } from '@/components/LiveRefreshButton';
+import { notifyTablesChanged } from '@/lib/liveSync';
 
 function formatDate(iso: string | null): string {
   if (!iso) return '—';
@@ -61,8 +64,6 @@ function CopyButton({ value }: { value: string }) {
 }
 
 export default function ClanWarWeightsPage({ clanTag, clanName, canEdit = true }: ClanWarWeightsPageProps) {
-  console.log('[ClanWarWeightsPage] clanTag prop:', clanTag, 'clanName prop:', clanName);
-
   // Fallback: read clan_tag from URL query params (?clan_tag=#TAG)
   const [urlClanTag, setUrlClanTag] = useState<string>('');
 
@@ -72,7 +73,6 @@ export default function ClanWarWeightsPage({ clanTag, clanName, canEdit = true }
       const tag = params.get('clan_tag');
       if (tag) {
         setUrlClanTag(tag);
-        console.log('[ClanWarWeightsPage] clanTag from URL:', tag);
       }
     } catch {
       // ignore
@@ -81,7 +81,6 @@ export default function ClanWarWeightsPage({ clanTag, clanName, canEdit = true }
 
   const resolvedClanTag = clanTag || urlClanTag;
 
-  console.log('[ClanWarWeightsPage] resolvedClanTag:', resolvedClanTag);
   const [weights, setWeights] = useState<ClanWarWeight[]>([]);
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
@@ -90,24 +89,33 @@ export default function ClanWarWeightsPage({ clanTag, clanName, canEdit = true }
   const [editingValue, setEditingValue] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const weightsSigRef = useRef<string | null>(null);
 
-  const loadWeights = async () => {
+  const loadWeights = useCallback(async (opts?: { silent?: boolean }): Promise<boolean> => {
+    const silent = opts?.silent ?? false;
     if (!supabase) {
-      setError('Supabase is not configured.');
-      setLoading(false);
-      return;
+      if (!silent) {
+        setError('Supabase is not configured.');
+        setLoading(false);
+      }
+      return false;
     }
     if (!resolvedClanTag || !resolvedClanTag.trim()) {
-      setError('Clan tag is required. Please select a clan from the sidebar.');
-      setLoading(false);
-      return;
+      if (!silent) {
+        setError('Clan tag is required. Please select a clan from the sidebar.');
+        setLoading(false);
+      }
+      return false;
     }
-    setLoading(true);
-    setError(null);
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const { data: session } = await supabase.auth.getSession();
       const token = session.session?.access_token;
       const response = await fetch(`/api/war-weights?clan_tag=${encodeURIComponent(resolvedClanTag)}`, {
+        cache: 'no-store',
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
       const body = (await response.json().catch(() => ({}))) as {
@@ -117,13 +125,25 @@ export default function ClanWarWeightsPage({ clanTag, clanName, canEdit = true }
       };
       if (!response.ok) throw new Error(body.error || `Failed to load war weights (HTTP ${response.status}).`);
       if (!body.ok) throw new Error(body.error || 'Failed to load war weights.');
-      setWeights(body.weights ?? []);
+      return commitIfChanged(weightsSigRef, body.weights ?? [], setWeights);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load war weights.');
+      if (!silent) {
+        setError(err instanceof Error ? err.message : 'Failed to load war weights.');
+      }
+      return false;
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
-  };
+  }, [resolvedClanTag]);
+
+  const live = useLiveRefresh({
+    onRefresh: () => loadWeights({ silent: true }),
+    tables: ['war_weights', 'clan_players'],
+    intervalMs: 20_000,
+    paused: editingMode || saving || syncing,
+    pauseReason: editingMode ? 'Auto-refresh paused while editing war weights' : 'Sync in progress',
+    enabled: Boolean(resolvedClanTag),
+  });
 
   const syncWeights = async () => {
     if (!supabase || syncing) return;
@@ -152,7 +172,9 @@ export default function ClanWarWeightsPage({ clanTag, clanName, canEdit = true }
       setNotice(`Synced ${body.updated ?? 0} war weight(s) for ${clanName}.`);
       setEditingMode(false);
       setEditingValue({});
-      await loadWeights();
+      await loadWeights({ silent: true });
+      live.markUpdated(true);
+      notifyTablesChanged(['war_weights', 'clan_players', 'cwl_entries', 'audit_log'], false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Sync failed.');
     } finally {
@@ -201,7 +223,9 @@ export default function ClanWarWeightsPage({ clanTag, clanName, canEdit = true }
       setNotice(`Updated ${body.updated ?? updates.length} war weight(s).`);
       setEditingMode(false);
       setEditingValue({});
-      await loadWeights();
+      await loadWeights({ silent: true });
+      live.markUpdated(true);
+      notifyTablesChanged(['war_weights', 'clan_players', 'cwl_entries', 'audit_log'], false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Batch update failed.');
     } finally {
@@ -210,8 +234,11 @@ export default function ClanWarWeightsPage({ clanTag, clanName, canEdit = true }
   };
 
   useEffect(() => {
-    void loadWeights();
-  }, [resolvedClanTag]);
+    weightsSigRef.current = null;
+    setEditingMode(false);
+    setEditingValue({});
+    void loadWeights({ silent: false }).then(() => live.markUpdated(false));
+  }, [resolvedClanTag, loadWeights]);
 
   const totalWeight = weights.reduce((sum, w) => sum + (w.war_weight ?? 0), 0);
   const hasChanges = Object.keys(editingValue).length > 0;
@@ -229,33 +256,50 @@ export default function ClanWarWeightsPage({ clanTag, clanName, canEdit = true }
             Edit values directly in the table, then save all changes together. WAR WEIGHT = VALUE × 5.
           </p>
         </div>
-        {canEdit && (
         <div className="flex flex-wrap items-center gap-3 self-start sm:self-auto">
-          <button
-            onClick={() => void syncWeights()}
-            disabled={syncing || saving}
-            className="astral-btn-ghost" title="Sync war weights and refresh the table">
-            {syncing ? <LoaderCircle className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
-            {syncing ? 'Syncing...' : 'Sync & Refresh'}
-          </button>
-          <button
-            onClick={() => {
-              if (editingMode && hasChanges) {
-                void saveValues();
-              } else {
-                setEditingMode((enabled) => !enabled);
-                if (editingMode) setEditingValue({});
-              }
-            }}
-            disabled={saving || syncing}
-            className="astral-btn-primary"
-            title={editingMode && hasChanges ? 'Save all edited war weights' : 'Enable editing'}
-          >
-            {saving ? <LoaderCircle className="w-4 h-4 animate-spin" /> : editingMode && hasChanges ? <Save className="w-4 h-4" /> : null}
-            {saving ? 'Saving...' : editingMode && hasChanges ? 'Save Changes' : 'Edit'}
-          </button>
+          <LiveRefreshButton live={live} disabled={editingMode} />
+          {canEdit && (
+            <>
+              <button
+                onClick={() => void syncWeights()}
+                disabled={syncing || saving}
+                className="astral-btn-ghost" title="Sync war weights from current CoC war">
+                {syncing ? <LoaderCircle className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
+                {syncing ? 'Syncing...' : 'Sync from War'}
+              </button>
+              <button
+                onClick={() => {
+                  if (editingMode && hasChanges) {
+                    void saveValues();
+                  } else {
+                    setEditingMode((enabled) => !enabled);
+                    if (editingMode) setEditingValue({});
+                  }
+                }}
+                disabled={saving || syncing}
+                className="astral-btn-primary"
+                title={editingMode && hasChanges ? 'Save all edited war weights' : 'Enable editing'}
+              >
+                {saving ? <LoaderCircle className="w-4 h-4 animate-spin" /> : editingMode && hasChanges ? <Save className="w-4 h-4" /> : null}
+                {saving ? 'Saving...' : editingMode && hasChanges ? 'Save Changes' : editingMode ? 'Done' : 'Edit'}
+              </button>
+              {editingMode && hasChanges && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingMode(false);
+                    setEditingValue({});
+                  }}
+                  disabled={saving}
+                  className="astral-btn-ghost"
+                  title="Discard war weight edits"
+                >
+                  <X className="w-4 h-4" /> Cancel
+                </button>
+              )}
+            </>
+          )}
         </div>
-        )}
       </div>
 
       {error && (

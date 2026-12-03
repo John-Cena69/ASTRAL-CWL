@@ -1,4 +1,4 @@
-﻿import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+﻿import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertCircle,
@@ -6,7 +6,6 @@ import {
   ChevronDown,
   ChevronUp,
   LoaderCircle,
-  RefreshCw,
   Search,
   Shield,
   Sparkles,
@@ -16,6 +15,9 @@ import {
 } from 'lucide-react';
 import { supabase } from '@/supabaseClient';
 import { compareClansByLeague } from '@/cwlLeague';
+import { commitIfChanged, useLiveRefresh } from '@/hooks/useLiveRefresh';
+import { LiveRefreshButton } from '@/components/LiveRefreshButton';
+import { notifyTablesChanged } from '@/lib/liveSync';
 
 interface Season {
   id: string;
@@ -177,6 +179,17 @@ function AddPlayersModal({
   }, []);
 
   const byId = useMemo(() => new Map(entries.map((entry) => [entry.id, entry])), [entries]);
+
+  // If another coordinator assigns one of our checked players live, prune it automatically
+  useEffect(() => {
+    setSelected((current) => {
+      const filtered = current.filter((id) => {
+        const entry = byId.get(id);
+        return Boolean(entry && !entry.cwl_clan_tag);
+      });
+      return filtered.length === current.length ? current : filtered;
+    });
+  }, [byId]);
   const q = query.trim().toLowerCase().replace(/^#/, '');
   const matches = (entry: Entry) =>
     !q ||
@@ -517,13 +530,16 @@ export default function CwlRosterPage({ canEdit = true }: { canEdit?: boolean })
   const [confirm, setConfirm] = useState<Confirm | null>(null);
   const [collapsedRosters, setCollapsedRosters] = useState<Set<string>>(() => new Set());
   const [search, setSearch] = useState('');
+  const dataSigRef = useRef<string | null>(null);
+  const rolesRef = useRef<DiscordRole[] | undefined>(undefined);
 
-  const request = async (method: 'GET' | 'POST', payload?: Record<string, unknown>) => {
+  const request = useCallback(async (method: 'GET' | 'POST', payload?: Record<string, unknown>, querySuffix = '') => {
     if (!supabase) throw new Error('Supabase is not configured.');
     const { data: session } = await supabase.auth.getSession();
     const token = session.session?.access_token;
-    const response = await fetch('/api/cwl-roster', {
+    const response = await fetch(`/api/cwl-roster${querySuffix}`, {
       method,
+      cache: 'no-store',
       headers: {
         'Content-Type': 'application/json',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -536,24 +552,56 @@ export default function CwlRosterPage({ canEdit = true }: { canEdit?: boolean })
     };
     if (!response.ok || body.ok === false) throw new Error(body.error || `HTTP ${response.status}`);
     return body;
-  };
+  }, []);
 
-  const load = async (silent = false) => {
+  const load = useCallback(async (silent = false): Promise<boolean> => {
     if (!silent) setLoading(true);
     try {
-      const body = (await request('GET')) as unknown as RosterData;
-      setData(body);
+      const skipRoles = silent && Array.isArray(rolesRef.current);
+      const body = (await request('GET', undefined, skipRoles ? '?skip_roles=1' : '')) as unknown as RosterData;
+      if (Array.isArray(body.discord_roles)) {
+        rolesRef.current = body.discord_roles;
+      }
+      const nextData: RosterData = {
+        ...body,
+        discord_roles: body.discord_roles ?? rolesRef.current ?? [],
+      };
       if (body.warning && !silent) setMessage(body.warning);
+      return commitIfChanged(dataSigRef, nextData, setData);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load roster.');
+      if (!silent) {
+        setError(err instanceof Error ? err.message : 'Failed to load roster.');
+      }
+      return false;
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
-  };
+  }, [request]);
+
+  const [addingTo, setAddingTo] = useState<string | null>(null);
+  const [savingClans, setSavingClans] = useState<Set<string>>(() => new Set());
+  const pendingOps = useRef(0);
+
+  const live = useLiveRefresh({
+    onRefresh: () => load(true),
+    tables: [
+      'cwl_entries',
+      'cwl_seasons',
+      'cwl_season_clans',
+      'cwl_clans',
+      'cwl_unregistered',
+      'clan_players',
+      'war_weights',
+    ],
+    intervalMs: 15_000,
+    paused: busy || savingClans.size > 0 || Boolean(confirm),
+    pauseReason: 'Saving roster changes',
+  });
 
   useEffect(() => {
-    void load();
-  }, []);
+    dataSigRef.current = null;
+    void load(false).then(() => live.markUpdated(false));
+  }, [load]);
 
   const act = async (payload: Record<string, unknown>, success?: string): Promise<boolean> => {
     setBusy(true);
@@ -562,6 +610,8 @@ export default function CwlRosterPage({ canEdit = true }: { canEdit?: boolean })
       await request('POST', payload);
       if (success) setMessage(success);
       await load(true);
+      live.markUpdated(true);
+      notifyTablesChanged(['cwl_season_clans', 'cwl_entries', 'audit_log'], false);
       return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Action failed.');
@@ -576,10 +626,6 @@ export default function CwlRosterPage({ canEdit = true }: { canEdit?: boolean })
     () => new Map((data?.clans ?? []).map((clan) => [clan.clan_tag, clan])),
     [data]
   );
-
-  const [addingTo, setAddingTo] = useState<string | null>(null);
-  const [savingClans, setSavingClans] = useState<Set<string>>(() => new Set());
-  const pendingOps = useRef(0);
 
   const markSaving = (tag: string, on: boolean) => {
     setSavingClans((current) => {
@@ -597,7 +643,16 @@ export default function CwlRosterPage({ canEdit = true }: { canEdit?: boolean })
     success?: string
   ) => {
     setError(null);
-    setData((prev) => (prev ? { ...prev, entries: mutate(prev.entries) } : prev));
+    setData((prev) => {
+      if (!prev) return prev;
+      const updated = { ...prev, entries: mutate(prev.entries) };
+      try {
+        dataSigRef.current = JSON.stringify(updated);
+      } catch {
+        // ignore
+      }
+      return updated;
+    });
     pendingOps.current += 1;
     markSaving(clanTag, true);
     try {
@@ -608,12 +663,16 @@ export default function CwlRosterPage({ canEdit = true }: { canEdit?: boolean })
           `${success ?? 'Saved.'} ${skipped} player(s) were skipped because someone else assigned them first.`
         );
       else if (success) setMessage(success);
+      notifyTablesChanged(['cwl_entries', 'audit_log'], false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Action failed.');
     } finally {
       pendingOps.current -= 1;
       markSaving(clanTag, false);
-      if (pendingOps.current === 0) void load(true);
+      if (pendingOps.current === 0) {
+        await load(true);
+        live.markUpdated(true);
+      }
     }
   };
 
@@ -810,15 +869,7 @@ export default function CwlRosterPage({ canEdit = true }: { canEdit?: boolean })
               </span>
             </div>
           )}
-          <button
-            type="button"
-            onClick={() => void load()}
-            disabled={loading}
-            className="astral-btn-ghost text-xs"
-            title="Refresh rosters"
-          >
-            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} /> Refresh
-          </button>
+          <LiveRefreshButton live={live} compact />
         </div>
       </div>
 

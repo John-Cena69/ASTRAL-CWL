@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useCallback } from 'react';
 import {
   Search,
   ArrowLeft,
@@ -16,6 +16,8 @@ import {
   X,
 } from 'lucide-react';
 import { supabase } from '@/supabaseClient';
+import { commitIfChanged, useLiveRefresh } from '@/hooks/useLiveRefresh';
+import { LiveRefreshButton } from '@/components/LiveRefreshButton';
 
 interface PlayerLabel {
   id: number;
@@ -272,6 +274,7 @@ export default function PlayerSearchPage() {
   });
 
   const discordPopupRef = useRef<HTMLDivElement | null>(null);
+  const playerDataSigRef = useRef<string | null>(null);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -302,7 +305,7 @@ export default function PlayerSearchPage() {
     }
   };
 
-  const saveRecentSearch = (tag: string, name: string) => {
+  const saveRecentSearch = useCallback((tag: string, name: string) => {
     setRecentTags((prev) => {
       const next = [
         { tag, name },
@@ -315,22 +318,24 @@ export default function PlayerSearchPage() {
       }
       return next;
     });
-  };
+  }, []);
 
-  const executeSearch = async (rawTagInput: string) => {
+  const executeSearch = useCallback(async (rawTagInput: string, silent = false): Promise<boolean> => {
     const trimmed = rawTagInput.trim();
     if (!trimmed) {
-      setError('Please enter a player tag (e.g. #2PP).');
-      return;
+      if (!silent) setError('Please enter a player tag (e.g. #2PP).');
+      return false;
     }
     if (!supabase) {
-      setError('Supabase is not configured.');
-      return;
+      if (!silent) setError('Supabase is not configured.');
+      return false;
     }
 
-    setLoading(true);
-    setError(null);
-    setShowDiscordPopup(false);
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+      setShowDiscordPopup(false);
+    }
 
     try {
       const { data: sessionData } = await supabase.auth.getSession();
@@ -339,6 +344,7 @@ export default function PlayerSearchPage() {
       const response = await fetch(
         `/api/player-search?tag=${encodeURIComponent(trimmed)}`,
         {
+          cache: 'no-store',
           headers: token ? { Authorization: `Bearer ${token}` } : {},
         }
       );
@@ -348,19 +354,33 @@ export default function PlayerSearchPage() {
         throw new Error(body.error || `Failed to fetch player (HTTP ${response.status}).`);
       }
 
-      setData(body);
-      setQuery(body.player.tag);
-      saveRecentSearch(body.player.tag, body.player.name);
+      if (!silent) {
+        setQuery(body.player.tag);
+        saveRecentSearch(body.player.tag, body.player.name);
+      }
+      return commitIfChanged(playerDataSigRef, body, setData);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not load player profile.');
+      if (!silent) {
+        setError(err instanceof Error ? err.message : 'Could not load player profile.');
+      }
+      return false;
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
-  };
+  }, [saveRecentSearch]);
+
+  const activePlayerTag = data?.player?.tag ?? null;
+  const live = useLiveRefresh({
+    onRefresh: () => (activePlayerTag ? executeSearch(activePlayerTag, true) : Promise.resolve(false)),
+    tables: ['strikes_confirmed', 'strikes_archive', 'clan_players', 'family_clans'],
+    intervalMs: 45_000,
+    enabled: Boolean(activePlayerTag),
+  });
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    void executeSearch(query);
+    playerDataSigRef.current = null;
+    void executeSearch(query, false).then(() => live.markUpdated(false));
   };
 
   const player = data?.player;
@@ -394,6 +414,7 @@ export default function PlayerSearchPage() {
     : null;
 
   const handleBackToSearch = () => {
+    playerDataSigRef.current = null;
     setData(null);
     setError(null);
     setShowDiscordPopup(false);
@@ -475,7 +496,8 @@ export default function PlayerSearchPage() {
                   type="button"
                   onClick={() => {
                     setQuery(item.tag);
-                    void executeSearch(item.tag);
+                    playerDataSigRef.current = null;
+                    void executeSearch(item.tag, false).then(() => live.markUpdated(false));
                   }}
                   className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs bg-space-900/70 hover:bg-astral-700/30 border border-astral-700/40 text-astral-200 hover:text-white transition"
                 >
@@ -519,10 +541,10 @@ export default function PlayerSearchPage() {
         </div>
       )}
 
-      {/* Main Big Player Card with Top-Left Back Button */}
+      {/* Main Big Player Card with Top-Left Back Button & Quiet Live Refresh */}
       {player && (
         <div className="space-y-3">
-          <div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <button
               type="button"
               onClick={handleBackToSearch}
@@ -531,6 +553,7 @@ export default function PlayerSearchPage() {
               <ArrowLeft className="w-3.5 h-3.5" />
               <span>Search Another Player</span>
             </button>
+            <LiveRefreshButton live={live} label="Refresh Profile" compact />
           </div>
 
           <article className="astral-card overflow-hidden shadow-2xl shadow-space-950/80 border border-astral-600/40">

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -10,7 +10,6 @@ import {
   LoaderCircle,
   Pencil,
   Plus,
-  RefreshCw,
   Save,
   Shield,
   Sparkles,
@@ -23,6 +22,9 @@ import {
 import { supabase } from '@/supabaseClient';
 import type { TrackedClan } from '@/types';
 import AuditLogTab from '@/components/AuditLogTab';
+import { commitIfChanged, useLiveRefresh } from '@/hooks/useLiveRefresh';
+import { LiveRefreshButton } from '@/components/LiveRefreshButton';
+import { notifyTablesChanged } from '@/lib/liveSync';
 
 type AccessLevel = 'none' | 'view' | 'edit';
 type ManagementTab = 'users' | 'permissions' | 'clans' | 'audit';
@@ -169,6 +171,8 @@ export default function DeveloperDashboard({ allowedRole = null }: DeveloperDash
   const [resetting, setResetting] = useState(false);
   const [resetSeason, setResetSeason] = useState('');
   const [showResetModal, setShowResetModal] = useState(false);
+  const clansSigRef = useRef<string | null>(null);
+  const accessSigRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!openDiscordId) return;
@@ -191,18 +195,23 @@ export default function DeveloperDashboard({ allowedRole = null }: DeveloperDash
     }
   };
 
-  const loadClans = async () => {
+  const loadClans = useCallback(async (silent = false): Promise<boolean> => {
     if (!supabase) {
-      setError('Supabase is not configured.');
-      setLoading(false);
-      return;
+      if (!silent) {
+        setError('Supabase is not configured.');
+        setLoading(false);
+      }
+      return false;
     }
-    setLoading(true);
-    setError(null);
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const { data: session } = await supabase.auth.getSession();
       const token = session.session?.access_token;
       const response = await fetch('/api/tracked-clans', {
+        cache: 'no-store',
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
       const body = (await response.json().catch(() => ({}))) as {
@@ -212,22 +221,27 @@ export default function DeveloperDashboard({ allowedRole = null }: DeveloperDash
       };
       if (!response.ok) throw new Error(body.error || `Failed to load clans (HTTP ${response.status}).`);
       if (!body.ok) throw new Error(body.error || 'Failed to load clans.');
-      setClans(body.clans ?? []);
+      return commitIfChanged(clansSigRef, body.clans ?? [], setClans);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load clans.');
+      if (!silent) {
+        setError(err instanceof Error ? err.message : 'Failed to load clans.');
+      }
+      return false;
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
-  };
+  }, []);
 
-  const loadAccess = async () => {
-    if (!supabase) return;
+  const loadAccess = useCallback(async (silent = false): Promise<boolean> => {
+    if (!supabase) return false;
     try {
       const { data: session } = await supabase.auth.getSession();
       const token = session.session?.access_token;
-      const response = await fetch('/api/access-management', {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      });
+      const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+      const [response, configResp] = await Promise.all([
+        fetch('/api/access-management', { cache: 'no-store', headers }),
+        fetch('/api/strike-config?type=global', { cache: 'no-store', headers }),
+      ]);
       const body = (await response.json().catch(() => ({}))) as {
         ok?: boolean;
         users?: AllowedUserRow[];
@@ -237,31 +251,73 @@ export default function DeveloperDashboard({ allowedRole = null }: DeveloperDash
         error?: string;
       };
       if (!response.ok || !body.ok) throw new Error(body.error || 'Failed to load access settings.');
-      setAccessUsers(body.users ?? []);
-      setAccessClans(body.clans ?? []);
-      setAccessPermissions(body.permissions ?? []);
-      setDbRoles(body.roles ?? []);
 
-      const configResp = await fetch('/api/strike-config?type=global', {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      });
       const configBody = (await configResp.json().catch(() => ({}))) as {
         ok?: boolean;
         reasons?: { id: string; value: number; reason_text: string; is_active: boolean }[];
       };
-      if (configBody.ok) {
-        setStrikeReasons(configBody.reasons ?? []);
-      }
+
+      return commitIfChanged(
+        accessSigRef,
+        {
+          users: body.users ?? [],
+          clans: body.clans ?? [],
+          permissions: body.permissions ?? [],
+          roles: body.roles ?? [],
+          reasons: configBody.ok ? (configBody.reasons ?? []) : null,
+        },
+        (payload) => {
+          setAccessUsers(payload.users);
+          setAccessClans(payload.clans);
+          setAccessPermissions(payload.permissions);
+          setDbRoles(payload.roles);
+          if (payload.reasons !== null) {
+            setStrikeReasons(payload.reasons);
+          }
+        }
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load access settings.');
+      if (!silent) {
+        setError(err instanceof Error ? err.message : 'Failed to load access settings.');
+      }
+      return false;
     }
-  };
+  }, []);
+
+  const refreshManagementQuietly = useCallback(async (): Promise<boolean> => {
+    const [cChanged, aChanged] = await Promise.all([
+      loadClans(true),
+      canManage ? loadAccess(true) : Promise.resolve(false),
+    ]);
+    return cChanged || aChanged;
+  }, [loadClans, loadAccess, canManage]);
+
+  const live = useLiveRefresh({
+    onRefresh: refreshManagementQuietly,
+    tables: ['allowed_user_ids', 'page_permissions', 'family_clans', 'strike_reasons_global'],
+    intervalMs: 30_000,
+    paused:
+      adding ||
+      Boolean(removingTag) ||
+      savingUser ||
+      Boolean(switchingUserId) ||
+      Boolean(deletingUserId) ||
+      creatingRole ||
+      Boolean(deletingRole) ||
+      savingPermissions ||
+      savingConfig ||
+      resetting ||
+      showResetModal,
+    pauseReason: 'Saving management settings',
+    enabled: canManage && activeTab !== 'audit',
+    publishGlobal: activeTab !== 'audit',
+  });
 
   useEffect(() => {
     let active = true;
     const checkTabsAndLoad = async () => {
       if (!supabase) {
-        void loadClans();
+        void loadClans(false);
         return;
       }
       if (isMgmt) {
@@ -269,8 +325,8 @@ export default function DeveloperDashboard({ allowedRole = null }: DeveloperDash
           setCanManage(true);
           setCanViewAudit(true);
         }
-        void loadClans();
-        void loadAccess();
+        await Promise.all([loadClans(false), loadAccess(false)]);
+        if (active) live.markUpdated(false);
         return;
       }
       const [mgmtRes, auditRes] = await Promise.all([
@@ -284,14 +340,14 @@ export default function DeveloperDashboard({ allowedRole = null }: DeveloperDash
         setCanViewAudit(allowAudit);
         if (!allowMgmt && allowAudit) setActiveTab('audit');
       }
-      void loadClans();
-      if (allowMgmt) void loadAccess();
+      await Promise.all([loadClans(false), allowMgmt ? loadAccess(false) : Promise.resolve(false)]);
+      if (active) live.markUpdated(false);
     };
     void checkTabsAndLoad();
     return () => {
       active = false;
     };
-  }, [isMgmt]);
+  }, [isMgmt, loadClans, loadAccess]);
 
   const saveAccess = async (payload: Record<string, unknown>, successText = 'Access settings saved.') => {
     if (!supabase) return;
@@ -306,7 +362,9 @@ export default function DeveloperDashboard({ allowedRole = null }: DeveloperDash
     });
     const body = (await response.json().catch(() => ({}))) as { ok?: boolean; error?: string };
     if (!response.ok || !body.ok) throw new Error(body.error || 'Failed to save access settings.');
-    await loadAccess();
+    await loadAccess(true);
+    live.markUpdated(true);
+    notifyTablesChanged(['allowed_user_ids', 'page_permissions', 'audit_log'], true);
     setMessage(successText);
   };
 
@@ -532,7 +590,9 @@ export default function DeveloperDashboard({ allowedRole = null }: DeveloperDash
       if (!response.ok || !body.ok) throw new Error(body.error || 'Failed to save strike reason.');
       setNewReasonValue('');
       setNewReasonText('');
-      await loadAccess();
+      await loadAccess(true);
+      live.markUpdated(true);
+      notifyTablesChanged(['strike_reasons_global', 'audit_log'], true);
       setMessage('Strike reason saved.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Save failed.');
@@ -557,7 +617,9 @@ export default function DeveloperDashboard({ allowedRole = null }: DeveloperDash
       });
       const body = (await response.json().catch(() => ({}))) as { ok?: boolean; error?: string };
       if (!response.ok || !body.ok) throw new Error(body.error || 'Failed to delete strike reason.');
-      await loadAccess();
+      await loadAccess(true);
+      live.markUpdated(true);
+      notifyTablesChanged(['strike_reasons_global', 'audit_log'], true);
       setMessage('Strike reason deleted.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Delete failed.');
@@ -590,7 +652,9 @@ export default function DeveloperDashboard({ allowedRole = null }: DeveloperDash
       if (!body.ok) throw new Error(body.error || 'Reset failed.');
       setMessage(`Season "${resetSeason}" — archived ${body.archived ?? 0} strike(s).`);
       setShowResetModal(false);
-      await loadAccess();
+      await loadAccess(true);
+      live.markUpdated(true);
+      notifyTablesChanged(['strikes_confirmed', 'strikes_archive', 'audit_log'], true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Reset failed.');
     } finally {
@@ -627,7 +691,9 @@ export default function DeveloperDashboard({ allowedRole = null }: DeveloperDash
       setTagInput('');
       setNameInput('');
       setMessage(`${name} (${tag}) added to tracked clans.`);
-      await loadClans();
+      await Promise.all([loadClans(true), loadAccess(true)]);
+      live.markUpdated(true);
+      notifyTablesChanged(['family_clans', 'audit_log'], true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Add failed.');
     } finally {
@@ -651,7 +717,9 @@ export default function DeveloperDashboard({ allowedRole = null }: DeveloperDash
       if (!response.ok) throw new Error(body.error || `Failed to remove clan (HTTP ${response.status}).`);
       if (!body.ok) throw new Error(body.error || 'Failed to remove clan.');
       setMessage(`${clanTag} removed from tracked clans.`);
-      await loadClans();
+      await Promise.all([loadClans(true), loadAccess(true)]);
+      live.markUpdated(true);
+      notifyTablesChanged(['family_clans', 'family_wars', 'audit_log'], true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Remove failed.');
     } finally {
@@ -730,16 +798,9 @@ export default function DeveloperDashboard({ allowedRole = null }: DeveloperDash
             Manage Discord users, custom roles, per-page View/Edit permissions, tracked clans, and strike settings.
           </p>
         </div>
-        <button
-          onClick={() => {
-            void loadClans();
-            void loadAccess();
-          }}
-          className="astral-btn-ghost self-start sm:self-auto"
-          title="Refresh management data"
-        >
-          <RefreshCw className="w-4 h-4" /> Refresh
-        </button>
+        {activeTab !== 'audit' && (
+          <LiveRefreshButton live={live} className="self-start sm:self-auto" />
+        )}
       </div>
 
       {/* Navigation Tabs */}

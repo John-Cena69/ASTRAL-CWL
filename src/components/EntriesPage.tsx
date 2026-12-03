@@ -1,4 +1,4 @@
-﻿import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+﻿import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertCircle,
@@ -10,7 +10,6 @@ import {
   ListChecks,
   LoaderCircle,
   Pencil,
-  RefreshCw,
   Search,
   Shield,
   Trash2,
@@ -20,6 +19,9 @@ import {
   X,
 } from 'lucide-react';
 import { supabase } from '@/supabaseClient';
+import { commitIfChanged, useLiveRefresh } from '@/hooks/useLiveRefresh';
+import { LiveRefreshButton } from '@/components/LiveRefreshButton';
+import { notifyTablesChanged } from '@/lib/liveSync';
 
 type SortKey = 'cwl_clan' | 'home_clan' | 'war_weight';
 type SortDir = 'asc' | 'desc';
@@ -207,16 +209,18 @@ export default function EntriesPage({ canEdit = true }: { canEdit?: boolean }) {
   const [sortKeys, setSortKeys] = useState<SortSpec[]>([]);
   const [clanFilter, setClanFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const entriesSigRef = useRef<string | null>(null);
+  const clansSigRef = useRef<string | null>(null);
 
-  useEffect(() => {
-    if (!supabase) return;
-    void supabase
+  const loadClanOptions = useCallback(async (): Promise<boolean> => {
+    if (!supabase) return false;
+    const { data } = await supabase
       .from('cwl_clans')
-      .select('clan_tag, clan_name, badge_url')
-      .then(({ data }) => {
-        const rows = (data ?? []) as CwlClanOption[];
-        setClanOptions(rows.sort((a, b) => (a.clan_name ?? '').localeCompare(b.clan_name ?? '')));
-      });
+      .select('clan_tag, clan_name, badge_url');
+    const rows = ((data ?? []) as CwlClanOption[]).sort((a, b) =>
+      (a.clan_name ?? '').localeCompare(b.clan_name ?? '')
+    );
+    return commitIfChanged(clansSigRef, rows, setClanOptions);
   }, []);
 
   const clanBadgeByTag = useMemo(
@@ -276,12 +280,13 @@ export default function EntriesPage({ canEdit = true }: { canEdit?: boolean }) {
   };
   const removeSort = (key: SortKey) => setSortKeys((current) => current.filter((item) => item.key !== key));
 
-  const call = async (method: 'GET' | 'PATCH' | 'DELETE', payload?: Record<string, unknown>) => {
+  const call = useCallback(async (method: 'GET' | 'PATCH' | 'DELETE', payload?: Record<string, unknown>) => {
     if (!supabase) throw new Error('Supabase is not configured.');
     const { data: session } = await supabase.auth.getSession();
     const token = session.session?.access_token;
     const response = await fetch('/api/cwl-entries', {
       method,
+      cache: 'no-store',
       headers: {
         'Content-Type': 'application/json',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -291,25 +296,41 @@ export default function EntriesPage({ canEdit = true }: { canEdit?: boolean }) {
     const body = (await response.json().catch(() => ({}))) as { ok?: boolean; error?: string; warning?: string | null; entries?: CwlEntry[] };
     if (!response.ok || body.ok === false) throw new Error(body.error || `HTTP ${response.status}`);
     return body;
-  };
+  }, []);
 
-  const load = async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const body = await call('GET');
-      setEntries(body.entries ?? []);
-      if (body.warning) setMessage(body.warning);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load entries.');
-    } finally {
-      setLoading(false);
+  const load = useCallback(async (silent = false): Promise<boolean> => {
+    if (!silent) {
+      setLoading(true);
+      setError(null);
     }
-  };
+    try {
+      const [body, clansChanged] = await Promise.all([call('GET'), loadClanOptions()]);
+      if (body.warning && !silent) setMessage(body.warning);
+      const entriesChanged = commitIfChanged(entriesSigRef, body.entries ?? [], setEntries);
+      return entriesChanged || clansChanged;
+    } catch (err) {
+      if (!silent) {
+        setError(err instanceof Error ? err.message : 'Failed to load entries.');
+      }
+      return false;
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  }, [call, loadClanOptions]);
+
+  const live = useLiveRefresh({
+    onRefresh: () => load(true),
+    tables: ['cwl_entries', 'cwl_clans', 'cwl_seasons', 'cwl_season_clans', 'clan_players', 'war_weights'],
+    intervalMs: 15_000,
+    paused: saving || deleting,
+    pauseReason: 'Saving entry changes',
+  });
 
   useEffect(() => {
-    void load();
-  }, []);
+    entriesSigRef.current = null;
+    clansSigRef.current = null;
+    void load(false).then(() => live.markUpdated(false));
+  }, [load]);
 
   const openEdit = (entry: CwlEntry) => {
     setEditing(entry);
@@ -333,7 +354,9 @@ export default function EntriesPage({ canEdit = true }: { canEdit?: boolean }) {
       await call('PATCH', payload);
       setEditing(null);
       setMessage(`${editing.player_name} updated.`);
-      await load();
+      await load(true);
+      live.markUpdated(true);
+      notifyTablesChanged(['cwl_entries', 'audit_log'], false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Save failed.');
     } finally {
@@ -347,9 +370,19 @@ export default function EntriesPage({ canEdit = true }: { canEdit?: boolean }) {
     setError(null);
     try {
       await call('DELETE', { id: pendingDelete.id });
-      setEntries((current) => current.filter((entry) => entry.id !== pendingDelete.id));
+      setEntries((current) => {
+        const next = current.filter((entry) => entry.id !== pendingDelete.id);
+        try {
+          entriesSigRef.current = JSON.stringify(next);
+        } catch {
+          // ignore
+        }
+        return next;
+      });
       setMessage(`${pendingDelete.player_name} removed from CWL entries.`);
       setPendingDelete(null);
+      live.markUpdated(true);
+      notifyTablesChanged(['cwl_entries', 'audit_log'], false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Delete failed.');
     } finally {
@@ -376,9 +409,7 @@ export default function EntriesPage({ canEdit = true }: { canEdit?: boolean }) {
             </div>
           </div>
         </div>
-        <button onClick={() => void load()} disabled={loading} className="astral-btn-ghost self-start sm:self-auto" title="Reload entries">
-          <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} /> Refresh
-        </button>
+        <LiveRefreshButton live={live} className="self-start sm:self-auto" />
       </div>
 
       {/* Summary Stats Cards (Interactive Quick-Filters) */}

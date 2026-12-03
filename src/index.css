@@ -5,8 +5,13 @@
 @tailwind utilities;
 
 @layer base {
+  html {
+    overflow-anchor: auto;
+  }
+
   body {
     @apply bg-space-900 text-astral-100 font-body antialiased;
+    overflow-anchor: auto;
   }
 }
 

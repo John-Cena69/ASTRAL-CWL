@@ -305,7 +305,17 @@ function getQuery(req: { url: string; query?: Record<string, string | string[] |
 
 /* ───────────────────── response helper ───────────────────── */
 
-function send(res: { status: (code: number) => { json: (body: unknown) => void } }, code: number, body: unknown): void {
+function send(
+  res: {
+    setHeader?: (name: string, value: string) => void;
+    status: (code: number) => { json: (body: unknown) => void };
+  },
+  code: number,
+  body: unknown
+): void {
+  if (typeof res.setHeader === 'function') {
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+  }
   res.status(code).json(body);
 }
 
@@ -468,6 +478,17 @@ interface DiscordProfileSummary {
 
 async function lookupDiscordProfile(discordId: string): Promise<DiscordProfileSummary> {
   const cleanId = discordId.trim();
+  if (/^\d{15,22}$/.test(cleanId)) {
+    const cached = discordNickCache.get(cleanId);
+    if (cached && Date.now() - cached.at < 15 * 60 * 1000) {
+      return {
+        discord_id: cleanId,
+        nickname: cached.name || cleanId,
+        username: cached.username || cleanId,
+        avatar_url: cached.avatarUrl,
+      };
+    }
+  }
   const stripDiscrim = (val: unknown): string =>
     typeof val === 'string' ? val.trim().replace(/#0$/, '') : '';
   let username = '';
@@ -562,12 +583,21 @@ async function lookupDiscordProfile(discordId: string): Promise<DiscordProfileSu
     }
   }
 
-  return {
+  const result: DiscordProfileSummary = {
     discord_id: cleanId,
     nickname: nickname || username || cleanId,
     username: username || cleanId,
     avatar_url: avatarUrl,
   };
+  if (/^\d{15,22}$/.test(cleanId)) {
+    discordNickCache.set(cleanId, {
+      name: result.nickname,
+      username: result.username,
+      avatarUrl: result.avatar_url,
+      at: Date.now(),
+    });
+  }
+  return result;
 }
 
 function normalizeAccessLevel(rawLevel: unknown, rawAllowed?: unknown): AccessLevel {
@@ -2063,7 +2093,13 @@ interface DiscordGuildRole {
   position: number;
 }
 
-async function fetchCwlGuildRoles(): Promise<{ roles: DiscordGuildRole[]; warning: string | null }> {
+let cwlGuildRolesCache: { roles: DiscordGuildRole[]; at: number } | null = null;
+const CWL_ROLES_CACHE_TTL_MS = 5 * 60 * 1000;
+
+async function fetchCwlGuildRoles(forceRefresh = false): Promise<{ roles: DiscordGuildRole[]; warning: string | null }> {
+  if (!forceRefresh && cwlGuildRolesCache && Date.now() - cwlGuildRolesCache.at < CWL_ROLES_CACHE_TTL_MS) {
+    return { roles: cwlGuildRolesCache.roles, warning: null };
+  }
   const token = (process.env.DISCORD_BOT_TOKEN ?? '').trim();
   if (!token) {
     return { roles: [], warning: 'DISCORD_BOT_TOKEN is not configured on the server; Discord roles could not be loaded.' };
@@ -2073,6 +2109,7 @@ async function fetchCwlGuildRoles(): Promise<{ roles: DiscordGuildRole[]; warnin
       headers: { Authorization: `Bot ${token}` },
     });
     if (!response.ok) {
+      if (cwlGuildRolesCache) return { roles: cwlGuildRolesCache.roles, warning: null };
       return { roles: [], warning: `Discord roles sync failed (HTTP ${response.status}).` };
     }
     const raw = (await response.json()) as Array<Record<string, unknown>>;
@@ -2087,8 +2124,10 @@ async function fetchCwlGuildRoles(): Promise<{ roles: DiscordGuildRole[]; warnin
       }))
       .filter((r) => r.id && r.name)
       .sort((a, b) => b.position - a.position || a.name.localeCompare(b.name));
+    cwlGuildRolesCache = { roles, at: Date.now() };
     return { roles, warning: null };
   } catch (err) {
+    if (cwlGuildRolesCache) return { roles: cwlGuildRolesCache.roles, warning: null };
     return { roles: [], warning: `Discord roles sync failed: ${err instanceof Error ? err.message : 'unknown error'}` };
   }
 }
@@ -2116,6 +2155,8 @@ async function handleCwlRoster(req: { method?: string; url: string; headers: Rec
     };
 
     if (method === 'GET') {
+      const q = getQuery(req);
+      const skipRoles = q.skip_roles === '1';
       const season = await getActive();
       const [{ data: past, error: pastError }, { data: allClans, error: clansError }, { data: entries, error: entriesError }, { data: rawEntries }, { data: unregisteredRows }, rolesResult] = await Promise.all([
         supabase.from('cwl_seasons').select('*').eq('status', 'closed').order('closed_at', { ascending: false }).limit(10),
@@ -2126,7 +2167,7 @@ async function handleCwlRoster(req: { method?: string; url: string; headers: Rec
           .from('cwl_unregistered')
           .select('id, player_name, player_tag, current_clan, cwl_clan_tag, status, updated_at')
           .order('player_name', { ascending: true }),
-        fetchCwlGuildRoles(),
+        skipRoles ? Promise.resolve({ roles: null as DiscordGuildRole[] | null, warning: null }) : fetchCwlGuildRoles(),
       ]);
       if (pastError) throw new Error(pastError.message);
       if (clansError) throw new Error(clansError.message);
@@ -2185,7 +2226,7 @@ async function handleCwlRoster(req: { method?: string; url: string; headers: Rec
         past_seasons: past ?? [],
         clans: allClans ?? [],
         season_clans: seasonClans,
-        discord_roles: rolesResult.roles,
+        ...(rolesResult.roles !== null ? { discord_roles: rolesResult.roles } : {}),
         entries: (entries ?? []).map((entry) => {
           const extra = rawById.get(entry.id as string);
           return {
@@ -2210,7 +2251,7 @@ async function handleCwlRoster(req: { method?: string; url: string; headers: Rec
     const action = String(body.action ?? '');
 
     if (action === 'sync_roles') {
-      const { roles, warning } = await fetchCwlGuildRoles();
+      const { roles, warning } = await fetchCwlGuildRoles(true);
       if (warning) return fail(502, warning);
       send(res, 200, { ok: true, discord_roles: roles });
       return;

@@ -23,6 +23,8 @@ import StrikeBoardPage from '@/components/StrikeBoardPage';
 import StrikeManagerPage from '@/components/StrikeManagerPage';
 import DeveloperDashboard from '@/components/DeveloperDashboard';
 import PlayerSearchPage from '@/components/PlayerSearchPage';
+import { HeaderLiveIndicator } from '@/components/LiveRefreshButton';
+import { subscribeLiveTables } from '@/lib/liveSync';
 
 export default function App() {
   const [error, setError] = useState<string | null>(null);
@@ -87,22 +89,30 @@ export default function App() {
       return;
     }
 
-    supabase
-      .rpc('get_clan_page_access_level', {
-        requested_clan_tag: clanTag,
-        requested_page_key: pageKey,
-      })
-      .then(({ data, error: rpcError }) => {
-        if (!active) return;
-        if (!rpcError && (data === 'none' || data === 'view' || data === 'edit')) {
-          setActiveAccessLevel(data);
-        } else {
-          setActiveAccessLevel('edit');
-        }
-      });
+    const refreshAccessLevel = () => {
+      supabase!
+        .rpc('get_clan_page_access_level', {
+          requested_clan_tag: clanTag,
+          requested_page_key: pageKey,
+        })
+        .then(({ data, error: rpcError }) => {
+          if (!active) return;
+          if (!rpcError && (data === 'none' || data === 'view' || data === 'edit')) {
+            setActiveAccessLevel(data);
+          } else {
+            setActiveAccessLevel('edit');
+          }
+        });
+    };
+
+    refreshAccessLevel();
+    const unsub = subscribeLiveTables(['page_permissions', 'allowed_user_ids'], () => {
+      refreshAccessLevel();
+    });
 
     return () => {
       active = false;
+      unsub();
     };
   }, [activePage, allowedRole]);
 
@@ -377,32 +387,35 @@ export default function App() {
               </div>
             </div>
 
-            <div className="relative">
-              <button
-                onClick={() => {
-                  setShowProfile((visible) => {
-                    const next = !visible;
-                    if (next) void refreshDiscordProfile();
-                    return next;
-                  });
-                }}
-                className="rounded-full focus:outline-none focus:ring-2 focus:ring-gold-400/70"
-                title="Open Discord profile"
-                aria-label="Open Discord profile"
-                aria-expanded={showProfile}
-              >
-                {avatarUrl ? (
-                  <img
-                    src={avatarUrl}
-                    alt=""
-                    className="w-9 h-9 rounded-full object-cover border border-gold-400/60"
-                  />
-                ) : (
-                  <div className="w-9 h-9 rounded-full bg-astral-700/70 flex items-center justify-center border border-gold-400/60">
-                    <Sparkles className="w-4 h-4 text-gold-300" />
-                  </div>
-                )}
-              </button>
+            <div className="flex items-center gap-3">
+              <HeaderLiveIndicator />
+              <div className="relative">
+                <button
+                  onClick={() => {
+                    setShowProfile((visible) => {
+                      const next = !visible;
+                      if (next) void refreshDiscordProfile();
+                      return next;
+                    });
+                  }}
+                  className="rounded-full focus:outline-none focus:ring-2 focus:ring-gold-400/70 block"
+                  title="Open Discord profile"
+                  aria-label="Open Discord profile"
+                  aria-expanded={showProfile}
+                >
+                  {avatarUrl ? (
+                    <img
+                      src={avatarUrl}
+                      alt=""
+                      className="w-9 h-9 rounded-full object-cover border border-gold-400/60"
+                    />
+                  ) : (
+                    <div className="w-9 h-9 rounded-full bg-astral-700/70 flex items-center justify-center border border-gold-400/60">
+                      <Sparkles className="w-4 h-4 text-gold-300" />
+                    </div>
+                  )}
+                </button>
+              </div>
             </div>
           </div>
         </div>

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -15,6 +15,9 @@ import {
   Trash2,
 } from 'lucide-react';
 import { supabase } from '@/supabaseClient';
+import { commitIfChanged, useLiveRefresh } from '@/hooks/useLiveRefresh';
+import { LiveRefreshButton } from '@/components/LiveRefreshButton';
+import { notifyTablesChanged } from '@/lib/liveSync';
 
 function formatDate(iso: string | null): string {
   if (!iso) return '—';
@@ -111,6 +114,7 @@ export default function StrikeBoardPage({ clanTag, clanName, canEdit = true }: S
   // Normalized tags of players currently on the clan's website roster.
   // null = roster unknown → everyone is treated as a current member.
   const [rosterTags, setRosterTags] = useState<Set<string> | null>(null);
+  const strikesSigRef = useRef<string | null>(null);
   const [showFormer, setShowFormer] = useState<boolean>(() => {
     try {
       return localStorage.getItem(FORMER_PREF_KEY) === '1';
@@ -131,18 +135,24 @@ export default function StrikeBoardPage({ clanTag, clanName, canEdit = true }: S
     });
   };
 
-  const loadStrikes = async () => {
+  const loadStrikes = useCallback(async (opts?: { silent?: boolean }): Promise<boolean> => {
+    const silent = opts?.silent ?? false;
     if (!supabase) {
-      setError('Supabase is not configured.');
-      setLoading(false);
-      return;
+      if (!silent) {
+        setError('Supabase is not configured.');
+        setLoading(false);
+      }
+      return false;
     }
-    setLoading(true);
-    setError(null);
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const { data: session } = await supabase.auth.getSession();
       const token = session.session?.access_token;
       const response = await fetch(`/api/strikes?action=confirmed&clan_tag=${encodeURIComponent(clanTag)}`, {
+        cache: 'no-store',
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
       const body = (await response.json().catch(() => ({}))) as {
@@ -153,18 +163,43 @@ export default function StrikeBoardPage({ clanTag, clanName, canEdit = true }: S
       };
       if (!response.ok) throw new Error(body.error || `Failed to load strikes (HTTP ${response.status}).`);
       if (!body.ok) throw new Error(body.error || 'Failed to load strikes.');
-      setStrikes(body.strikes ?? []);
-      setRosterTags(
+      const nextStrikes = body.strikes ?? [];
+      const nextRosterList =
         Array.isArray(body.roster_tags) && body.roster_tags.length > 0
-          ? new Set(body.roster_tags.map(normTag))
-          : null
+          ? body.roster_tags.map(normTag).sort()
+          : null;
+      return commitIfChanged(
+        strikesSigRef,
+        { strikes: nextStrikes, rosterTags: nextRosterList },
+        (payload) => {
+          setStrikes(payload.strikes);
+          setRosterTags(payload.rosterTags ? new Set(payload.rosterTags) : null);
+        }
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load strikes.');
+      if (!silent) {
+        setError(err instanceof Error ? err.message : 'Failed to load strikes.');
+      }
+      return false;
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
-  };
+  }, [clanTag]);
+
+  const live = useLiveRefresh({
+    onRefresh: () => loadStrikes({ silent: true }),
+    tables: ['strikes_confirmed', 'strikes_archive', 'clan_players'],
+    intervalMs: 20_000,
+    paused:
+      Boolean(editingId) ||
+      Boolean(resolvingId) ||
+      reducing ||
+      showMonthlyConfirm ||
+      showClanGamesConfirm ||
+      showClanGamesPicker,
+    pauseReason: editingId ? 'Auto-refresh paused while editing strike' : 'Strike action in progress',
+    enabled: Boolean(clanTag),
+  });
 
   const resolveStrike = async (id: string) => {
     if (!supabase) return;
@@ -197,7 +232,9 @@ export default function StrikeBoardPage({ clanTag, clanName, canEdit = true }: S
       if (!response.ok) throw new Error(body.error || `Resolve failed (HTTP ${response.status}).`);
       if (!body.ok) throw new Error(body.error || 'Resolve failed.');
       setNotice('Strike resolved.');
-      await loadStrikes();
+      await loadStrikes({ silent: true });
+      live.markUpdated(true);
+      notifyTablesChanged(['strikes_confirmed', 'audit_log'], false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Resolve failed.');
     } finally {
@@ -271,7 +308,9 @@ export default function StrikeBoardPage({ clanTag, clanName, canEdit = true }: S
       if (!body.ok) throw new Error(body.error || 'Edit failed.');
       setNotice('Strike updated.');
       cancelEdit();
-      await loadStrikes();
+      await loadStrikes({ silent: true });
+      live.markUpdated(true);
+      notifyTablesChanged(['strikes_confirmed', 'audit_log'], false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Edit failed.');
     } finally {
@@ -321,7 +360,9 @@ export default function StrikeBoardPage({ clanTag, clanName, canEdit = true }: S
       if (!response.ok) throw new Error(body.error || `Reduction failed (HTTP ${response.status}).`);
       if (!body.ok) throw new Error(body.error || 'Reduction failed.');
       setNotice(`Monthly reduction applied to ${body.inserted ?? 0} player(s).`);
-      await loadStrikes();
+      await loadStrikes({ silent: true });
+      live.markUpdated(true);
+      notifyTablesChanged(['strikes_confirmed', 'audit_log'], false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Reduction failed.');
     } finally {
@@ -378,7 +419,9 @@ export default function StrikeBoardPage({ clanTag, clanName, canEdit = true }: S
       if (!response.ok) throw new Error(body.error || `Reduction failed (HTTP ${response.status}).`);
       if (!body.ok) throw new Error(body.error || 'Reduction failed.');
       setNotice(`Clan Games reduction applied to ${body.inserted ?? 0} player(s).`);
-      await loadStrikes();
+      await loadStrikes({ silent: true });
+      live.markUpdated(true);
+      notifyTablesChanged(['strikes_confirmed', 'audit_log'], false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Reduction failed.');
     } finally {
@@ -387,8 +430,9 @@ export default function StrikeBoardPage({ clanTag, clanName, canEdit = true }: S
   };
 
   useEffect(() => {
-    void loadStrikes();
-  }, [clanTag]);
+    strikesSigRef.current = null;
+    void loadStrikes({ silent: false }).then(() => live.markUpdated(false));
+  }, [clanTag, loadStrikes]);
 
   // Group strikes by player
   const playerMap = new Map<string, {
@@ -644,13 +688,8 @@ export default function StrikeBoardPage({ clanTag, clanName, canEdit = true }: S
             Active confirmed strikes per player, sorted by highest total strike value. Players no longer in the roster are listed at the bottom.
           </p>
         </div>
-        <div className="flex items-center gap-2 self-start sm:self-auto">
-          <button
-            onClick={() => void loadStrikes()}
-            className="astral-btn-ghost" title="Refresh strike board">
-            {loading ? <LoaderCircle className="w-4 h-4 animate-spin" /> : <Clock className="w-4 h-4" />}
-            {loading ? 'Loading...' : 'Refresh'}
-          </button>
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          <LiveRefreshButton live={live} disabled={Boolean(editingId)} />
           {canEdit && (
             <>
               <button

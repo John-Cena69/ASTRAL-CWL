@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Database,
   Flag,
@@ -13,6 +13,7 @@ import {
 import type { PageKey, TrackedClan, ClanPage } from '@/types';
 import { clanPageKey } from '@/types';
 import { supabase } from '@/supabaseClient';
+import { commitIfChanged, useLiveRefresh } from '@/hooks/useLiveRefresh';
 
 interface SidebarItem {
   key: PageKey | string;
@@ -93,110 +94,137 @@ export default function Sidebar({ open, activePage, onNavigate, onInitialNavigat
   };
 
   const activeClanPage = isClanPageActive(activePage) ? activePage : null;
+  const sidebarSigRef = useRef<string | null>(null);
 
-  useEffect(() => {
-    let active = true;
-    const loadClans = async () => {
-      if (!supabase) {
-        setLoading(false);
-        return;
-      }
-      const client = supabase;
-      const globalKeys = ['cwl', 'fillers', 'wars', 'clan_management', 'audit_log'];
-      const globalAccess = await Promise.all(globalKeys.map(async (pageKey) => {
-        const result = await client.rpc('can_access_clan_page', { requested_clan_tag: '*', requested_page_key: pageKey });
-        return [pageKey, result.error ? true : result.data !== false] as const;
-      }));
-      if (active) setGlobalPageAccess(Object.fromEntries(globalAccess));
-      try {
-        // Try the API route first (works under vercel dev / deployed)
-        const { data: session } = await supabase.auth.getSession();
-        const token = session.session?.access_token;
-        const response = await fetch('/api/tracked-clans', {
-          headers: token ? { Authorization: `Bearer ${token}` } : {},
-        });
-        if (response.ok) {
-          const body = (await response.json()) as {
-            ok?: boolean;
-            clans?: unknown;
-            error?: string;
-          };
-          if (active && body.ok) {
-            const clans = Array.isArray(body.clans)
-              ? body.clans.map(normalizeTrackedClan).filter((clan): clan is TrackedClan => clan !== null)
-              : [];
-            setTrackedClans(clans);
-            const accessEntries = await Promise.all(clans.map(async (clan) => {
-              const keys = ['clan_home', 'war_weights', 'strike_board', 'strike_manager'] as const;
-              const results = await Promise.all(
-                keys.map(async (k) => {
-                  const res = await client.rpc('can_access_clan_page', {
-                    requested_clan_tag: clan.clan_tag,
-                    requested_page_key: k,
-                  });
-                  return [k, res.error ? true : res.data !== false] as const;
-                })
-              );
-              return [clan.clan_tag, Object.fromEntries(results)] as const;
-            }));
-            if (active) setClanPageAccess(Object.fromEntries(accessEntries));
-            if (active && !initialNavigationSet.current) {
-              const firstClanEntry = clans.find((clan) => {
-                const map = accessEntries.find(([tag]) => tag === clan.clan_tag)?.[1];
-                return map && (map.clan_home || map.war_weights || map.strike_board || map.strike_manager);
-              });
-              const firstClanMap = firstClanEntry
-                ? accessEntries.find(([tag]) => tag === firstClanEntry.clan_tag)?.[1]
-                : null;
-              const firstClanSubPage = firstClanMap?.clan_home
-                ? 'home'
-                : firstClanMap?.war_weights
-                  ? 'war-weights'
-                  : firstClanMap?.strike_board
-                    ? 'strike-board'
-                    : 'strike-manager';
-              const firstPage: PageKey | ClanPage | null =
-                globalAccess.find(([key, allowed]) => key === 'cwl' && allowed) ? 'clans'
-                  : globalAccess.find(([key, allowed]) => key === 'fillers' && allowed) ? 'accounts'
-                    : globalAccess.find(([key, allowed]) => key === 'wars' && allowed) ? 'wars'
-                      : firstClanEntry ? clanPageKey(firstClanEntry.clan_tag, firstClanEntry.clan_name, firstClanSubPage)
-                        : globalAccess.find(([key, allowed]) => (key === 'clan_management' || key === 'audit_log') && allowed) ? 'developer'
-                          : null;
-              if (firstPage) {
-                initialNavigationSet.current = true;
-                onInitialNavigate(firstPage);
-              }
+  const loadClans = useCallback(async (silent = false): Promise<boolean> => {
+    if (!supabase) {
+      if (!silent) setLoading(false);
+      return false;
+    }
+    const client = supabase;
+    const globalKeys = ['cwl', 'fillers', 'wars', 'clan_management', 'audit_log'];
+    const globalAccess = await Promise.all(globalKeys.map(async (pageKey) => {
+      const result = await client.rpc('can_access_clan_page', { requested_clan_tag: '*', requested_page_key: pageKey });
+      return [pageKey, result.error ? true : result.data !== false] as const;
+    }));
+    const nextGlobalMap = Object.fromEntries(globalAccess);
+
+    try {
+      // Try the API route first (works under vercel dev / deployed)
+      const { data: session } = await supabase.auth.getSession();
+      const token = session.session?.access_token;
+      const response = await fetch('/api/tracked-clans', {
+        cache: 'no-store',
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (response.ok) {
+        const body = (await response.json()) as {
+          ok?: boolean;
+          clans?: unknown;
+          error?: string;
+        };
+        if (body.ok) {
+          const clans = Array.isArray(body.clans)
+            ? body.clans.map(normalizeTrackedClan).filter((clan): clan is TrackedClan => clan !== null)
+            : [];
+          const accessEntries = await Promise.all(clans.map(async (clan) => {
+            const keys = ['clan_home', 'war_weights', 'strike_board', 'strike_manager'] as const;
+            const results = await Promise.all(
+              keys.map(async (k) => {
+                const res = await client.rpc('can_access_clan_page', {
+                  requested_clan_tag: clan.clan_tag,
+                  requested_page_key: k,
+                });
+                return [k, res.error ? true : res.data !== false] as const;
+              })
+            );
+            return [clan.clan_tag, Object.fromEntries(results)] as const;
+          }));
+          const nextClanAccess = Object.fromEntries(accessEntries);
+
+          const changed = commitIfChanged(
+            sidebarSigRef,
+            { clans, clanAccess: nextClanAccess, globalAccess: nextGlobalMap },
+            (payload) => {
+              setTrackedClans(payload.clans);
+              setClanPageAccess(payload.clanAccess);
+              setGlobalPageAccess(payload.globalAccess);
+            }
+          );
+          setClansError(null);
+
+          if (!initialNavigationSet.current) {
+            const firstClanEntry = clans.find((clan) => {
+              const map = accessEntries.find(([tag]) => tag === clan.clan_tag)?.[1];
+              return map && (map.clan_home || map.war_weights || map.strike_board || map.strike_manager);
+            });
+            const firstClanMap = firstClanEntry
+              ? accessEntries.find(([tag]) => tag === firstClanEntry.clan_tag)?.[1]
+              : null;
+            const firstClanSubPage = firstClanMap?.clan_home
+              ? 'home'
+              : firstClanMap?.war_weights
+                ? 'war-weights'
+                : firstClanMap?.strike_board
+                  ? 'strike-board'
+                  : 'strike-manager';
+            const firstPage: PageKey | ClanPage | null =
+              globalAccess.find(([key, allowed]) => key === 'cwl' && allowed) ? 'clans'
+                : globalAccess.find(([key, allowed]) => key === 'fillers' && allowed) ? 'accounts'
+                  : globalAccess.find(([key, allowed]) => key === 'wars' && allowed) ? 'wars'
+                    : firstClanEntry ? clanPageKey(firstClanEntry.clan_tag, firstClanEntry.clan_name, firstClanSubPage)
+                      : globalAccess.find(([key, allowed]) => (key === 'clan_management' || key === 'audit_log') && allowed) ? 'developer'
+                        : null;
+            if (firstPage) {
+              initialNavigationSet.current = true;
+              onInitialNavigate(firstPage);
             }
           }
-          if (active && !body.ok) setClansError(body.error || 'Failed to load clans.');
-        } else {
-          const body = (await response.json().catch(() => ({}))) as { error?: string };
-          setClansError(body.error || `HTTP ${response.status}`);
+          return changed;
         }
-      } catch {
-        // Fall back to direct Supabase read
-        try {
-          const { data } = await supabase.from('family_clans').select('clan_tag, clan_name').order('clan_name');
-          if (active) {
-            setTrackedClans(
-              (data ?? [])
-                .map(normalizeTrackedClan)
-                .filter((clan): clan is TrackedClan => clan !== null)
-            );
-          }
-        } catch {
-          // Ignore
-        }
-      } finally {
-        if (active) {
-          setLoading(false);
-          setAccessLoaded(true);
-        }
+        if (!silent && !body.ok) setClansError(body.error || 'Failed to load clans.');
+      } else if (!silent) {
+        const body = (await response.json().catch(() => ({}))) as { error?: string };
+        setClansError(body.error || `HTTP ${response.status}`);
       }
-    };
-    loadClans();
-    return () => { active = false; };
+    } catch {
+      // Fall back to direct Supabase read
+      try {
+        const { data } = await supabase.from('family_clans').select('clan_tag, clan_name').order('clan_name');
+        const fallbackClans = (data ?? [])
+          .map(normalizeTrackedClan)
+          .filter((clan): clan is TrackedClan => clan !== null);
+        return commitIfChanged(
+          sidebarSigRef,
+          { clans: fallbackClans, globalAccess: nextGlobalMap },
+          (payload) => {
+            setTrackedClans(payload.clans);
+            setGlobalPageAccess(payload.globalAccess);
+          }
+        );
+      } catch {
+        // Ignore
+      }
+    } finally {
+      if (!silent) {
+        setLoading(false);
+        setAccessLoaded(true);
+      }
+    }
+    return false;
   }, [onInitialNavigate]);
+
+  useEffect(() => {
+    void loadClans(false);
+  }, [loadClans]);
+
+  useLiveRefresh({
+    onRefresh: () => loadClans(true),
+    tables: ['family_clans', 'page_permissions', 'allowed_user_ids'],
+    intervalMs: 60_000,
+    enabled: accessLoaded,
+    publishGlobal: false,
+  });
 
   useEffect(() => {
     if (accessLoaded) {
@@ -295,8 +323,6 @@ export default function Sidebar({ open, activePage, onNavigate, onInitialNavigat
               </p>
               <div className="space-y-1">
                 {clanSections.filter((section) => section.items.length > 0).map((section) => {
-                  const activeHome = activeClanPage?.clanTag === section.clanTag && activeClanPage.page === 'home';
-                  const activeWeights = activeClanPage?.clanTag === section.clanTag && activeClanPage.page === 'war-weights';
                   return (
                     <div key={section.clanTag} className="mb-1">
                       <div className="flex items-center gap-3 w-full px-3 py-2.5 rounded-xl text-sm font-medium transition border bg-space-800/40 border-astral-700/30">
@@ -317,7 +343,7 @@ export default function Sidebar({ open, activePage, onNavigate, onInitialNavigat
                                   : 'text-astral-300/60 hover:text-white hover:bg-astral-700/20'
                               }`}
                             >
-                              <span className="w-2 h-2 rounded-full {active ? 'bg-gold-400' : 'bg-transparent'}"></span>
+                              <span className={`w-1.5 h-1.5 rounded-full ${active ? 'bg-gold-400' : 'bg-transparent'}`} />
                               {item.label}
                             </button>
                           );

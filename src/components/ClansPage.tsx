@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Activity,
@@ -28,6 +28,9 @@ import {
 } from 'lucide-react';
 import { supabase } from '@/supabaseClient';
 import { compareClansByLeague } from '@/cwlLeague';
+import { commitIfChanged, useLiveRefresh } from '@/hooks/useLiveRefresh';
+import { LiveRefreshButton } from '@/components/LiveRefreshButton';
+import { notifyTablesChanged } from '@/lib/liveSync';
 
 interface CwlClan {
   clan_tag: string;
@@ -474,13 +477,18 @@ export default function ClansPage({ canEdit = true }: { canEdit?: boolean }) {
   const [savingRoles, setSavingRoles] = useState<Set<string>>(() => new Set());
   const [roleSearch, setRoleSearch] = useState('');
   const pendingRoleOps = useRef(0);
+  const clansSigRef = useRef<string | null>(null);
+  const signupSigRef = useRef<string | null>(null);
+  const seasonSigRef = useRef<string | null>(null);
+  const rolesCacheRef = useRef<DiscordRole[] | undefined>(undefined);
 
-  const rosterRequest = async (method: 'GET' | 'POST', payload?: Record<string, unknown>) => {
+  const rosterRequest = useCallback(async (method: 'GET' | 'POST', payload?: Record<string, unknown>, querySuffix = '') => {
     if (!supabase) throw new Error('Supabase is not configured.');
     const { data: session } = await supabase.auth.getSession();
     const token = session.session?.access_token;
-    const response = await fetch('/api/cwl-roster', {
+    const response = await fetch(`/api/cwl-roster${querySuffix}`, {
       method,
+      cache: 'no-store',
       headers: {
         'Content-Type': 'application/json',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -493,49 +501,65 @@ export default function ClansPage({ canEdit = true }: { canEdit?: boolean }) {
     };
     if (!response.ok || body.ok === false) throw new Error(body.error || `HTTP ${response.status}`);
     return body;
-  };
+  }, []);
 
-  const loadSeasonData = async (silent = false) => {
+  const loadSeasonData = useCallback(async (silent = false): Promise<boolean> => {
     if (!silent) setSeasonLoading(true);
     try {
-      const body = (await rosterRequest('GET')) as unknown as RosterData;
-      setRosterData(body);
+      const skipRoles = silent && Array.isArray(rolesCacheRef.current);
+      const body = (await rosterRequest('GET', undefined, skipRoles ? '?skip_roles=1' : '')) as unknown as RosterData;
+      if (Array.isArray(body.discord_roles)) {
+        rolesCacheRef.current = body.discord_roles;
+      }
+      const nextData: RosterData = {
+        ...body,
+        discord_roles: body.discord_roles ?? rolesCacheRef.current ?? [],
+      };
       if (body.warning && !silent) setMessage(body.warning);
+      return commitIfChanged(seasonSigRef, nextData, setRosterData);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load CWL season data.');
+      if (!silent) {
+        setError(err instanceof Error ? err.message : 'Failed to load CWL season data.');
+      }
+      return false;
     } finally {
-      setSeasonLoading(false);
+      if (!silent) setSeasonLoading(false);
     }
-  };
+  }, [rosterRequest]);
 
-  const loadClans = async () => {
+  const loadClans = useCallback(async (silent = false): Promise<boolean> => {
     if (!supabase) {
-      setError('Supabase is not configured. Add the values from .env.local and restart the app.');
-      setLoading(false);
-      return;
+      if (!silent) {
+        setError('Supabase is not configured. Add the values from .env.local and restart the app.');
+        setLoading(false);
+      }
+      return false;
     }
-    setLoading(true);
-    setError(null);
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     const { data, error: loadError } = await supabase
       .from('cwl_clans')
       .select('clan_tag, clan_name, cwl_league, leader_name, badge_url');
-    if (loadError) setError(loadError.message);
-    else setClans(sortClans((data ?? []) as CwlClan[]));
-    setLoading(false);
-  };
-
-  useEffect(() => {
-    void loadClans();
-    void loadSignup();
-    void loadSeasonData();
+    if (loadError) {
+      if (!silent) setError(loadError.message);
+      if (!silent) setLoading(false);
+      return false;
+    }
+    const sorted = sortClans((data ?? []) as CwlClan[]);
+    const changed = commitIfChanged(clansSigRef, sorted, setClans);
+    if (!silent) setLoading(false);
+    return changed;
   }, []);
 
-  const signupFetch = async (init: { method: 'GET' | 'POST'; body?: string }) => {
+  const signupFetch = useCallback(async (init: { method: 'GET' | 'POST'; body?: string }) => {
     if (!supabase) throw new Error('Supabase is not configured.');
     const { data: session } = await supabase.auth.getSession();
     const token = session.session?.access_token;
     const response = await fetch('/api/cwl-signup-settings', {
       ...init,
+      cache: 'no-store',
       headers: {
         'Content-Type': 'application/json',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -550,20 +574,63 @@ export default function ClansPage({ canEdit = true }: { canEdit?: boolean }) {
     };
     if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
     return body;
-  };
+  }, []);
 
-  const loadSignup = async () => {
+  const loadSignup = useCallback(async (silent = false): Promise<boolean> => {
     try {
       const body = await signupFetch({ method: 'GET' });
-      setCwlSettings({
+      const nextSettings: Record<CwlSettingKey, boolean | null> = {
         cwl_signup_enabled: Boolean(body.cwl_signup_enabled ?? body.enabled),
         cwl_roster_enabled: Boolean(body.cwl_roster_enabled),
         cwl_tracker_enabled: Boolean(body.cwl_tracker_enabled),
-      });
+      };
+      return commitIfChanged(signupSigRef, nextSettings, setCwlSettings);
     } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : 'Failed to load CWL settings.');
+      if (!silent) {
+        setError(loadError instanceof Error ? loadError.message : 'Failed to load CWL settings.');
+      }
+      return false;
     }
-  };
+  }, [signupFetch]);
+
+  const refreshDashboardQuietly = useCallback(async (): Promise<boolean> => {
+    const [cChanged, sChanged, rChanged] = await Promise.all([
+      loadClans(true),
+      loadSignup(true),
+      loadSeasonData(true),
+    ]);
+    return cChanged || sChanged || rChanged;
+  }, [loadClans, loadSignup, loadSeasonData]);
+
+  const anySettingSaving =
+    savingSettings.cwl_signup_enabled ||
+    savingSettings.cwl_roster_enabled ||
+    savingSettings.cwl_tracker_enabled;
+
+  const live = useLiveRefresh({
+    onRefresh: refreshDashboardQuietly,
+    tables: ['cwl_clans', 'cwl_seasons', 'cwl_season_clans', 'cwl_entries', 'bot_settings'],
+    intervalMs: 20_000,
+    paused:
+      draft !== null ||
+      seasonBusy ||
+      saving ||
+      Boolean(deletingTag) ||
+      savingRoles.size > 0 ||
+      anySettingSaving ||
+      syncingRoles ||
+      Boolean(confirm),
+    pauseReason: draft !== null ? 'Auto-refresh paused while selecting season clans' : 'Saving CWL changes',
+  });
+
+  useEffect(() => {
+    clansSigRef.current = null;
+    signupSigRef.current = null;
+    seasonSigRef.current = null;
+    void Promise.all([loadClans(false), loadSignup(false), loadSeasonData(false)]).then(() => {
+      live.markUpdated(false);
+    });
+  }, [loadClans, loadSignup, loadSeasonData]);
 
   const toggleSetting = async (key: CwlSettingKey) => {
     const current = cwlSettings[key];
@@ -572,7 +639,17 @@ export default function ClansPage({ canEdit = true }: { canEdit?: boolean }) {
     setSavingSettings((prev) => ({ ...prev, [key]: true }));
     try {
       await signupFetch({ method: 'POST', body: JSON.stringify({ setting_name: key, enabled: next }) });
-      setCwlSettings((prev) => ({ ...prev, [key]: next }));
+      setCwlSettings((prev) => {
+        const updated = { ...prev, [key]: next };
+        try {
+          signupSigRef.current = JSON.stringify(updated);
+        } catch {
+          // ignore
+        }
+        return updated;
+      });
+      live.markUpdated(true);
+      notifyTablesChanged(['bot_settings', 'audit_log'], false);
     } catch (saveError) {
       setError(saveError instanceof Error ? saveError.message : 'Failed to update CWL setting.');
     } finally {
@@ -587,6 +664,8 @@ export default function ClansPage({ canEdit = true }: { canEdit?: boolean }) {
       await rosterRequest('POST', payload);
       if (successMsg) setMessage(successMsg);
       await loadSeasonData(true);
+      live.markUpdated(true);
+      notifyTablesChanged(['cwl_seasons', 'cwl_season_clans', 'cwl_entries', 'audit_log'], false);
       return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Action failed.');
@@ -603,7 +682,17 @@ export default function ClansPage({ canEdit = true }: { canEdit?: boolean }) {
     try {
       const body = await rosterRequest('POST', { action: 'sync_roles' });
       const roles = Array.isArray(body.discord_roles) ? (body.discord_roles as DiscordRole[]) : [];
-      setRosterData((prev) => (prev ? { ...prev, discord_roles: roles } : prev));
+      rolesCacheRef.current = roles;
+      setRosterData((prev) => {
+        if (!prev) return prev;
+        const updated = { ...prev, discord_roles: roles };
+        try {
+          seasonSigRef.current = JSON.stringify(updated);
+        } catch {
+          // ignore
+        }
+        return updated;
+      });
       setMessage(`Synced ${roles.length} Discord role(s) from server.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to sync Discord roles.');
@@ -643,7 +732,11 @@ export default function ClansPage({ canEdit = true }: { canEdit?: boolean }) {
       } finally {
         pendingRoleOps.current -= 1;
         markRoleSaving(clanTag, false);
-        if (pendingRoleOps.current === 0) void loadSeasonData(true);
+        if (pendingRoleOps.current === 0) {
+          await loadSeasonData(true);
+          live.markUpdated(true);
+          notifyTablesChanged(['cwl_season_clans', 'audit_log'], false);
+        }
       }
     })();
   };
@@ -776,7 +869,9 @@ export default function ClansPage({ canEdit = true }: { canEdit?: boolean }) {
       setTagInput('');
       setShowAdd(false);
       setMessage(`${tag} added — details fetched from the CoC API.`);
-      await Promise.all([loadClans(), loadSeasonData(true)]);
+      await Promise.all([loadClans(true), loadSeasonData(true)]);
+      live.markUpdated(true);
+      notifyTablesChanged(['cwl_clans', 'audit_log'], false);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Add failed.';
       setError(
@@ -802,7 +897,9 @@ export default function ClansPage({ canEdit = true }: { canEdit?: boolean }) {
       };
       const errDetail = body.errors?.length ? ` Issues: ${body.errors.join(' | ').slice(0, 300)}` : '';
       setMessage(`Refreshed ${body.refreshed ?? 0} of ${body.total ?? 0} clan(s) from the CoC API.${errDetail}`);
-      await Promise.all([loadClans(), loadSeasonData(true)]);
+      await Promise.all([loadClans(true), loadSeasonData(true)]);
+      live.markUpdated(true);
+      notifyTablesChanged(['cwl_clans', 'audit_log'], false);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Refresh failed.';
       setError(
@@ -822,9 +919,19 @@ export default function ClansPage({ canEdit = true }: { canEdit?: boolean }) {
     setMessage(null);
     try {
       await authedFetch('DELETE', { clan_tag: clanTag });
-      setClans((current) => current.filter((clan) => clan.clan_tag !== clanTag));
+      setClans((current) => {
+        const next = current.filter((clan) => clan.clan_tag !== clanTag);
+        try {
+          clansSigRef.current = JSON.stringify(next);
+        } catch {
+          // ignore
+        }
+        return next;
+      });
       setMessage(`${clanTag} removed.`);
       await loadSeasonData(true);
+      live.markUpdated(true);
+      notifyTablesChanged(['cwl_clans', 'cwl_season_clans', 'cwl_entries', 'audit_log'], false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Delete failed.');
     } finally {
@@ -929,6 +1036,7 @@ export default function ClansPage({ canEdit = true }: { canEdit?: boolean }) {
                 {loading ? 'Loading...' : `${clans.length} ${clans.length === 1 ? 'clan' : 'clans'}`}
               </span>
             </div>
+            <LiveRefreshButton live={live} compact />
           </div>
         </div>
       </header>

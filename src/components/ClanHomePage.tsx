@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CopyIcon,
@@ -14,6 +14,9 @@ import {
 import { supabase } from '@/supabaseClient';
 import type { ClanRosterPlayer } from '@/types';
 import { ROLE_OPTIONS } from '@/types';
+import { commitIfChanged, useLiveRefresh } from '@/hooks/useLiveRefresh';
+import { LiveRefreshButton } from '@/components/LiveRefreshButton';
+import { notifyTablesChanged } from '@/lib/liveSync';
 
 const ROLE_STYLES: Record<string, string> = {
   Leader: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
@@ -83,8 +86,6 @@ function CopyButton({ value }: { value: string }) {
 }
 
 export default function ClanHomePage({ clanTag, clanName, canEdit = true }: ClanHomePageProps) {
-  console.log('[ClanHomePage] clanTag prop:', clanTag, 'clanName prop:', clanName);
-
   // Fallback: read clan_tag from URL query params (?clan_tag=#TAG)
   const [urlClanTag, setUrlClanTag] = useState<string>('');
 
@@ -94,7 +95,6 @@ export default function ClanHomePage({ clanTag, clanName, canEdit = true }: Clan
       const tag = params.get('clan_tag');
       if (tag) {
         setUrlClanTag(tag);
-        console.log('[ClanHomePage] clanTag from URL:', tag);
       }
     } catch {
       // ignore
@@ -103,7 +103,6 @@ export default function ClanHomePage({ clanTag, clanName, canEdit = true }: Clan
 
   const resolvedClanTag = clanTag || urlClanTag;
 
-  console.log('[ClanHomePage] resolvedClanTag:', resolvedClanTag);
   const [players, setPlayers] = useState<ClanRosterPlayer[]>([]);
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
@@ -121,24 +120,33 @@ export default function ClanHomePage({ clanTag, clanName, canEdit = true }: Clan
   const [editingValues, setEditingValues] = useState<Record<string, { tag: string; role: string; joinDate: string; warWeight: string }>>({});
   const [pendingDeleteTag, setPendingDeleteTag] = useState<string | null>(null);
   const [deletingTag, setDeletingTag] = useState<string | null>(null);
+  const playersSigRef = useRef<string | null>(null);
 
-  const loadRoster = async () => {
+  const loadRoster = useCallback(async (opts?: { silent?: boolean }): Promise<boolean> => {
+    const silent = opts?.silent ?? false;
     if (!supabase) {
-      setError('Supabase is not configured.');
-      setLoading(false);
-      return;
+      if (!silent) {
+        setError('Supabase is not configured.');
+        setLoading(false);
+      }
+      return false;
     }
     if (!resolvedClanTag || !resolvedClanTag.trim()) {
-      setError('Clan tag is required. Please select a clan from the sidebar.');
-      setLoading(false);
-      return;
+      if (!silent) {
+        setError('Clan tag is required. Please select a clan from the sidebar.');
+        setLoading(false);
+      }
+      return false;
     }
-    setLoading(true);
-    setError(null);
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const { data: session } = await supabase.auth.getSession();
       const token = session.session?.access_token;
       const response = await fetch(`/api/clan-roster?clan_tag=${encodeURIComponent(resolvedClanTag)}`, {
+        cache: 'no-store',
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
       const body = (await response.json().catch(() => ({}))) as {
@@ -148,13 +156,25 @@ export default function ClanHomePage({ clanTag, clanName, canEdit = true }: Clan
       };
       if (!response.ok) throw new Error(body.error || `Failed to load roster (HTTP ${response.status}).`);
       if (!body.ok) throw new Error(body.error || 'Failed to load roster.');
-      setPlayers(body.players ?? []);
+      return commitIfChanged(playersSigRef, body.players ?? [], setPlayers);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load roster.');
+      if (!silent) {
+        setError(err instanceof Error ? err.message : 'Failed to load roster.');
+      }
+      return false;
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
-  };
+  }, [resolvedClanTag]);
+
+  const live = useLiveRefresh({
+    onRefresh: () => loadRoster({ silent: true }),
+    tables: ['clan_players', 'war_weights', 'family_clans'],
+    intervalMs: 20_000,
+    paused: editingMode || saving || syncing || addingPlayer || Boolean(deletingTag) || Boolean(pendingDeleteTag),
+    pauseReason: editingMode ? 'Auto-refresh paused while editing roster' : 'Roster action in progress',
+    enabled: Boolean(resolvedClanTag),
+  });
 
   const syncRoster = async () => {
     if (!supabase || syncing) return;
@@ -181,7 +201,9 @@ export default function ClanHomePage({ clanTag, clanName, canEdit = true }: Clan
       if (!response.ok) throw new Error(body.error || `Sync failed (HTTP ${response.status}).`);
       if (!body.ok) throw new Error(body.error || 'Sync failed.');
       setNotice(`Synced ${body.updated ?? 0} player(s) for ${body.clan_name ?? clanName}.`);
-      await loadRoster();
+      await loadRoster({ silent: true });
+      live.markUpdated(true);
+      notifyTablesChanged(['clan_players', 'cwl_entries', 'audit_log'], false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Sync failed.');
     } finally {
@@ -218,7 +240,9 @@ export default function ClanHomePage({ clanTag, clanName, canEdit = true }: Clan
       setNotice(`Player added to ${clanName}.`);
       setAddPlayerTag('');
       setShowAddPlayer(false);
-      await loadRoster();
+      await loadRoster({ silent: true });
+      live.markUpdated(true);
+      notifyTablesChanged(['clan_players', 'cwl_entries', 'audit_log'], false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Add failed.');
     } finally {
@@ -356,7 +380,9 @@ export default function ClanHomePage({ clanTag, clanName, canEdit = true }: Clan
       }
       setNotice(`Updated ${updatedCount} player(s).`);
       cancelEdit();
-      await loadRoster();
+      await loadRoster({ silent: true });
+      live.markUpdated(true);
+      notifyTablesChanged(['clan_players', 'war_weights', 'cwl_entries', 'audit_log'], false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Batch update failed.');
     } finally {
@@ -387,7 +413,9 @@ export default function ClanHomePage({ clanTag, clanName, canEdit = true }: Clan
       if (!response.ok) throw new Error(body.error || `Delete failed (HTTP ${response.status}).`);
       if (!body.ok) throw new Error(body.error || 'Delete failed.');
       setNotice(`Player ${playerTag} removed from roster.`);
-      await loadRoster();
+      await loadRoster({ silent: true });
+      live.markUpdated(true);
+      notifyTablesChanged(['clan_players', 'strikes_confirmed', 'cwl_entries', 'audit_log'], false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Delete failed.');
     } finally {
@@ -396,8 +424,11 @@ export default function ClanHomePage({ clanTag, clanName, canEdit = true }: Clan
   };
 
   useEffect(() => {
-    void loadRoster();
-  }, [clanTag]);
+    playersSigRef.current = null;
+    setEditingMode(false);
+    setEditingValues({});
+    void loadRoster({ silent: false }).then(() => live.markUpdated(false));
+  }, [resolvedClanTag, loadRoster]);
 
   return (
     <main className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 py-6 pb-16 space-y-6">
@@ -412,47 +443,50 @@ export default function ClanHomePage({ clanTag, clanName, canEdit = true }: Clan
             Website roster validated against the current in-game roster. Join Date is hidden but drives Days in Clan.
           </p>
         </div>
-        {canEdit && (
         <div className="flex flex-wrap items-center gap-3 self-start sm:self-auto">
-          <button
-            onClick={() => {
-              if (editingMode) {
-                if (Object.keys(editingValues).length > 0) void saveEdits();
-              } else {
-                startEdit();
-              }
-            }}
-            disabled={syncing || saving || players.length === 0}
-            className="astral-btn-primary"
-            title={editingMode ? 'Save all roster changes' : 'Enable roster editing'}
-          >
-            {saving ? <LoaderCircle className="w-4 h-4 animate-spin" /> : editingMode ? <Save className="w-4 h-4" /> : null}
-            {saving ? 'Saving...' : editingMode ? 'Save Changes' : 'Edit'}
-          </button>
-          {editingMode && (
-            <button
-              onClick={cancelEdit}
-              disabled={saving}
-              className="astral-btn-ghost"
-              title="Discard roster edits"
-            >
-              <X className="w-4 h-4" /> Cancel
-            </button>
+          <LiveRefreshButton live={live} disabled={editingMode} />
+          {canEdit && (
+            <>
+              <button
+                onClick={() => {
+                  if (editingMode) {
+                    if (Object.keys(editingValues).length > 0) void saveEdits();
+                  } else {
+                    startEdit();
+                  }
+                }}
+                disabled={syncing || saving || players.length === 0}
+                className="astral-btn-primary"
+                title={editingMode ? 'Save all roster changes' : 'Enable roster editing'}
+              >
+                {saving ? <LoaderCircle className="w-4 h-4 animate-spin" /> : editingMode ? <Save className="w-4 h-4" /> : null}
+                {saving ? 'Saving...' : editingMode ? 'Save Changes' : 'Edit'}
+              </button>
+              {editingMode && (
+                <button
+                  onClick={cancelEdit}
+                  disabled={saving}
+                  className="astral-btn-ghost"
+                  title="Discard roster edits"
+                >
+                  <X className="w-4 h-4" /> Cancel
+                </button>
+              )}
+              <button
+                onClick={() => void syncRoster()}
+                disabled={syncing || editingMode}
+                className="astral-btn-ghost" title="Validate website players against the current CoC roster">
+                {syncing ? <LoaderCircle className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
+                {syncing ? 'Validating...' : 'Validate Roster'}
+              </button>
+              <button
+                onClick={() => setShowAddPlayer((prev) => !prev)}
+                className="astral-btn-primary" title="Add player to roster">
+                <Plus className="w-4 h-4" /> Add Player
+              </button>
+            </>
           )}
-          <button
-            onClick={() => void syncRoster()}
-            disabled={syncing || editingMode}
-            className="astral-btn-ghost" title="Validate website players against the current CoC roster">
-            {syncing ? <LoaderCircle className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
-            {syncing ? 'Validating...' : 'Validate Roster'}
-          </button>
-          <button
-            onClick={() => setShowAddPlayer((prev) => !prev)}
-            className="astral-btn-primary" title="Add player to roster">
-            <Plus className="w-4 h-4" /> Add Player
-          </button>
         </div>
-        )}
       </div>
 
       {error && (
@@ -593,7 +627,9 @@ export default function ClanHomePage({ clanTag, clanName, canEdit = true }: Clan
                   <th className="px-4 py-3 text-center text-astral-300/60 font-medium">Status</th>
                   <th className="px-4 py-3 text-center text-astral-300/60 font-medium">Days in Clan</th>
                   <th className="px-4 py-3 text-center text-astral-300/60 font-medium">War Weight</th>
-                  <th className="px-4 py-3 text-center text-astral-300/60 font-medium w-12">Remove</th>
+                  {editingMode && (
+                    <th className="px-4 py-3 text-center text-astral-300/60 font-medium w-12">Remove</th>
+                  )}
                 </tr>
               </thead>
               <tbody>

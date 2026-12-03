@@ -29,6 +29,9 @@ import {
 } from 'lucide-react';
 import { supabase } from '@/supabaseClient';
 import type { TrackedClan } from '@/types';
+import { useLiveRefresh } from '@/hooks/useLiveRefresh';
+import { LiveRefreshButton } from '@/components/LiveRefreshButton';
+import { notifyTablesChanged } from '@/lib/liveSync';
 
 export interface AuditLogEntry {
   id: number;
@@ -662,6 +665,7 @@ export default function AuditLogTab({ canRevert, knownClans = [], onCountChange 
   const [revertingId, setRevertingId] = useState<number | null>(null);
 
   const actorPopupRef = useRef<HTMLDivElement | null>(null);
+  const auditSigRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (knownClans.length > 0 && clans.length === 0) setClans(knownClans);
@@ -707,16 +711,19 @@ export default function AuditLogTab({ canRevert, knownClans = [], onCountChange 
   }, [dateRange, customFrom, customTo]);
 
   const fetchLogs = useCallback(
-    async (opts?: { beforeId?: number; keepOverview?: boolean }) => {
+    async (opts?: { beforeId?: number; keepOverview?: boolean; silent?: boolean }): Promise<boolean> => {
+      const silent = Boolean(opts?.silent);
       if (!supabase) {
-        setError('Supabase is not configured.');
-        setLoading(false);
-        return;
+        if (!silent) {
+          setError('Supabase is not configured.');
+          setLoading(false);
+        }
+        return false;
       }
       const isLoadMore = Boolean(opts?.beforeId);
       if (isLoadMore) setLoadingMore(true);
-      else setLoading(true);
-      setError(null);
+      else if (!silent) setLoading(true);
+      if (!silent) setError(null);
 
       try {
         const { data: session } = await supabase.auth.getSession();
@@ -736,6 +743,7 @@ export default function AuditLogTab({ canRevert, knownClans = [], onCountChange 
         if (to) params.set('to', to);
 
         const resp = await fetch(`/api/audit-log?${params.toString()}`, {
+          cache: 'no-store',
           headers: token ? { Authorization: `Bearer ${token}` } : {},
         });
         const body = (await resp.json().catch(() => ({}))) as {
@@ -753,7 +761,7 @@ export default function AuditLogTab({ canRevert, knownClans = [], onCountChange 
           setNotInstalled(true);
           setLogs([]);
           setTotal(0);
-          return;
+          return false;
         }
         if (!resp.ok || !body.ok) {
           throw new Error(body.error || `Failed to load audit log (HTTP ${resp.status}).`);
@@ -761,29 +769,76 @@ export default function AuditLogTab({ canRevert, knownClans = [], onCountChange 
 
         setNotInstalled(false);
         const rows = (body.logs ?? []).filter((r) => !isIgnoredNoOpUpdate(r));
-        setLogs((prev) => (isLoadMore ? [...prev, ...rows] : rows));
         const nextTotal = body.total ?? rows.length;
-        setTotal(nextTotal);
-        setNextCursor(body.next_cursor ?? null);
-        if (body.overview) {
-          setOverview(body.overview);
-          onCountChange?.(body.overview.total);
-        } else if (!isLoadMore) {
-          onCountChange?.(nextTotal);
+
+        if (isLoadMore) {
+          setLogs((prev) => [...prev, ...rows]);
+          setTotal(nextTotal);
+          setNextCursor(body.next_cursor ?? null);
+          return rows.length > 0;
         }
-        if (Array.isArray(body.clans) && body.clans.length > 0) setClans(body.clans);
+
+        const nextSig = JSON.stringify({
+          head: rows.map((r) => [r.id, r.reverted_at, r.reverted_by]),
+          total: nextTotal,
+          ovTotal: body.overview?.total ?? null,
+          ovReverted: body.overview?.reverted ?? null,
+        });
+        const isFirst = auditSigRef.current === null;
+        const changed = auditSigRef.current !== nextSig;
+        auditSigRef.current = nextSig;
+
+        if (changed) {
+          if (silent) {
+            // Merge new & updated head entries while keeping any older paginated entries intact
+            setLogs((prev) => {
+              if (prev.length === 0 || rows.length === 0) return rows;
+              const incomingById = new Map(rows.map((r) => [r.id, r]));
+              const minIncomingId = rows[rows.length - 1].id;
+              const olderKept = prev
+                .filter((p) => p.id < minIncomingId && !incomingById.has(p.id));
+              return [...rows, ...olderKept];
+            });
+          } else {
+            setLogs(rows);
+            setNextCursor(body.next_cursor ?? null);
+          }
+          setTotal(nextTotal);
+          if (body.overview) {
+            setOverview(body.overview);
+            onCountChange?.(body.overview.total);
+          } else {
+            onCountChange?.(nextTotal);
+          }
+          if (Array.isArray(body.clans) && body.clans.length > 0) setClans(body.clans);
+        }
+
+        return !isFirst && changed;
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to load audit log.');
+        if (!silent) {
+          setError(err instanceof Error ? err.message : 'Failed to load audit log.');
+        }
+        return false;
       } finally {
-        setLoading(false);
-        setLoadingMore(false);
+        if (!silent) setLoading(false);
+        if (isLoadMore) setLoadingMore(false);
       }
     },
     [tableFilter, opFilter, actorFilter, clanFilter, revertedFilter, debouncedQuery, computeDateBounds, onCountChange]
   );
 
+  const live = useLiveRefresh({
+    onRefresh: () => fetchLogs({ silent: true }),
+    tables: ['*'],
+    intervalMs: 20_000,
+    paused: Boolean(revertTarget) || revertingId !== null || loadingMore,
+    pauseReason: 'Audit action in progress',
+    enabled: !notInstalled,
+  });
+
   useEffect(() => {
-    void fetchLogs();
+    auditSigRef.current = null;
+    void fetchLogs({ silent: false }).then(() => live.markUpdated(false));
   }, [fetchLogs]);
 
   const copyText = async (text: string, key: string) => {
@@ -852,7 +907,9 @@ export default function AuditLogTab({ canRevert, knownClans = [], onCountChange 
       if (!resp.ok || !body.ok) throw new Error(body.error || `Revert failed (HTTP ${resp.status}).`);
       setRevertTarget(null);
       setNotice(`Reverted change #${entry.id}${body.new_log_id ? ` (recorded as #${body.new_log_id})` : ''}.`);
-      await fetchLogs();
+      await fetchLogs({ silent: true });
+      live.markUpdated(true);
+      notifyTablesChanged([entry.table_name, 'audit_log'], true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Revert failed.');
     } finally {
@@ -1800,15 +1857,7 @@ export default function AuditLogTab({ canRevert, knownClans = [], onCountChange 
               Export CSV
             </button>
 
-            <button
-              type="button"
-              onClick={() => void fetchLogs()}
-              className="astral-btn-ghost text-xs py-1.5 px-2.5"
-              title="Refresh audit log"
-            >
-              {loading ? <LoaderCircle className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-              Refresh
-            </button>
+            <LiveRefreshButton live={live} compact />
           </div>
         </div>
 

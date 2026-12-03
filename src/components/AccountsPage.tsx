@@ -1,6 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, ArrowUpDown, Check, Database, Edit2, Filter, LoaderCircle, Plus, RefreshCw, Search, Trash2, X } from 'lucide-react';
 import { supabase } from '@/supabaseClient';
+import { commitIfChanged, useLiveRefresh } from '@/hooks/useLiveRefresh';
+import { LiveRefreshButton } from '@/components/LiveRefreshButton';
+import { notifyTablesChanged } from '@/lib/liveSync';
 
 interface FillerAccount {
   player_tag: string;
@@ -52,16 +55,21 @@ export default function AccountsPage({ canEdit = true }: { canEdit?: boolean }) 
   const [editingOwner, setEditingOwner] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const accountsSigRef = useRef<string | null>(null);
 
-  const loadAccounts = async () => {
+  const loadAccounts = useCallback(async (silent = false): Promise<boolean> => {
     if (!supabase) {
-      setError('Supabase is not configured. Add the values from .env.local and restart the app.');
-      setLoading(false);
-      return;
+      if (!silent) {
+        setError('Supabase is not configured. Add the values from .env.local and restart the app.');
+        setLoading(false);
+      }
+      return false;
     }
 
-    setLoading(true);
-    setError(null);
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     const [{ data: accountRows, error: accountError }, { data: clanRows, error: clanError }] =
       await Promise.all([
         supabase.from('filler_accounts').select('player_tag, player_name, clan_tag, clan_name, town_hall, war_weight, owner').order('player_tag'),
@@ -69,31 +77,48 @@ export default function AccountsPage({ canEdit = true }: { canEdit?: boolean }) 
       ]);
 
     if (accountError || clanError) {
-      setError(accountError?.message || clanError?.message || 'Could not load account data.');
-      setLoading(false);
-      return;
+      if (!silent) {
+        setError(accountError?.message || clanError?.message || 'Could not load account data.');
+        setLoading(false);
+      }
+      return false;
     }
 
     const clanMap = new Map((clanRows ?? []).map((clan) => [clan.clan_tag, clan.clan_name]));
-    setClans(clanRows ?? []);
-    setAccounts(
-      ((accountRows ?? []) as FillerAccount[]).map((account) => {
-        const familyClanName = account.clan_tag ? clanMap.get(account.clan_tag) : undefined;
-        return {
-          ...account,
-          clan_tag: familyClanName ? account.clan_tag : null,
-          clan_name: familyClanName ?? account.clan_name,
-        };
-      })
+    const nextClans = clanRows ?? [];
+    const nextAccounts = ((accountRows ?? []) as FillerAccount[]).map((account) => {
+      const familyClanName = account.clan_tag ? clanMap.get(account.clan_tag) : undefined;
+      return {
+        ...account,
+        clan_tag: familyClanName ? account.clan_tag : null,
+        clan_name: familyClanName ?? account.clan_name,
+      };
+    });
+
+    const changed = commitIfChanged(
+      accountsSigRef,
+      { accounts: nextAccounts, clans: nextClans },
+      (payload) => {
+        setClans(payload.clans);
+        setAccounts(payload.accounts);
+      }
     );
-    setLoading(false);
-  };
+    if (!silent) setLoading(false);
+    return changed;
+  }, []);
+
+  const live = useLiveRefresh({
+    onRefresh: () => loadAccounts(true),
+    tables: ['filler_accounts', 'family_clans'],
+    intervalMs: 20_000,
+    paused: Boolean(editingTag) || Boolean(updatingTag) || saving || syncing || Boolean(deletingTag),
+    pauseReason: editingTag ? 'Auto-refresh paused while editing account' : 'Account action in progress',
+  });
 
   useEffect(() => {
-    void loadAccounts();
-    const refreshTimer = window.setInterval(() => void loadAccounts(), 60_000);
-    return () => window.clearInterval(refreshTimer);
-  }, []);
+    accountsSigRef.current = null;
+    void loadAccounts(false).then(() => live.markUpdated(false));
+  }, [loadAccounts]);
 
   const filteredAccounts = useMemo(() => {
     const playerQuery = playerFilter.trim().toUpperCase();
@@ -167,7 +192,9 @@ export default function AccountsPage({ canEdit = true }: { canEdit?: boolean }) 
       setForm(emptyForm);
       setShowAddAccount(false);
       setMessage(`${playerTag} was added.`);
-      await loadAccounts();
+      await loadAccounts(true);
+      live.markUpdated(true);
+      notifyTablesChanged(['filler_accounts', 'audit_log'], false);
     }
     setSaving(false);
   };
@@ -187,7 +214,9 @@ export default function AccountsPage({ canEdit = true }: { canEdit?: boolean }) 
       const body = (await response.json().catch(() => ({}))) as { error?: string; updated?: number };
       if (!response.ok) throw new Error(body.error || `Sync failed (HTTP ${response.status}).`);
       setMessage(`Synced ${body.updated ?? 0} account(s) from the CoC API.`);
-      await loadAccounts();
+      await loadAccounts(true);
+      live.markUpdated(true);
+      notifyTablesChanged(['filler_accounts', 'family_wars', 'audit_log'], false);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Sync failed.';
       setError(
@@ -207,7 +236,19 @@ export default function AccountsPage({ canEdit = true }: { canEdit?: boolean }) 
     setError(null);
     const { error: deleteError } = await supabase.from('filler_accounts').delete().eq('player_tag', playerTag);
     if (deleteError) setError(deleteError.message);
-    else setAccounts((current) => current.filter((account) => account.player_tag !== playerTag));
+    else {
+      setAccounts((current) => {
+        const next = current.filter((account) => account.player_tag !== playerTag);
+        try {
+          accountsSigRef.current = JSON.stringify({ accounts: next, clans });
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+      live.markUpdated(true);
+      notifyTablesChanged(['filler_accounts', 'audit_log'], false);
+    }
     setDeletingTag(null);
   };
 
@@ -250,11 +291,21 @@ export default function AccountsPage({ canEdit = true }: { canEdit?: boolean }) 
     if (updateError) {
       setError(updateError.message);
     } else {
-      setAccounts((current) => current.map((account) =>
-        account.player_tag === playerTag ? { ...account, war_weight: warWeight, owner } : account
-      ));
+      setAccounts((current) => {
+        const next = current.map((account) =>
+          account.player_tag === playerTag ? { ...account, war_weight: warWeight, owner } : account
+        );
+        try {
+          accountsSigRef.current = JSON.stringify({ accounts: next, clans });
+        } catch {
+          // ignore
+        }
+        return next;
+      });
       setMessage(`${playerTag} account details updated.`);
       cancelWeightEdit();
+      live.markUpdated(true);
+      notifyTablesChanged(['filler_accounts', 'audit_log'], false);
     }
     setUpdatingTag(null);
   };
@@ -279,15 +330,13 @@ export default function AccountsPage({ canEdit = true }: { canEdit?: boolean }) 
           </div>
           <p className="mt-1 text-sm text-astral-300/60">Track account ownership and clan placement.</p>
         </div>
-        <div className="flex items-center gap-2 self-start md:self-auto">
+        <div className="flex flex-wrap items-center gap-2 self-start md:self-auto">
           {canEdit && (
             <button onClick={() => setShowAddAccount((current) => !current)} className="astral-btn-primary" title="Add account">
               <Plus className="w-4 h-4" /> Add account
             </button>
           )}
-          <button onClick={() => void loadAccounts()} className="astral-btn-ghost" title="Refresh accounts">
-            <RefreshCw className="w-4 h-4" /> Refresh
-          </button>
+          <LiveRefreshButton live={live} disabled={Boolean(editingTag)} />
           {canEdit && (
             <button onClick={() => void handleSync()} disabled={syncing} className="astral-btn-ghost" title="Fetch latest player data from the CoC API">
               {syncing ? <LoaderCircle className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}

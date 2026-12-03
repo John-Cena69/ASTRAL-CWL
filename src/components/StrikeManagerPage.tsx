@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -6,7 +6,6 @@ import {
   LoaderCircle,
   Pencil,
   Plus,
-  RefreshCw,
   Save,
   Shield,
   Star,
@@ -17,6 +16,9 @@ import {
 import { supabase } from '@/supabaseClient';
 import type { ClanRosterPlayer } from '@/types';
 import StrikePlayerPicker from '@/components/StrikePlayerPicker';
+import { commitIfChanged, useLiveRefresh } from '@/hooks/useLiveRefresh';
+import { LiveRefreshButton } from '@/components/LiveRefreshButton';
+import { notifyTablesChanged } from '@/lib/liveSync';
 
 function formatDate(iso: string | null): string {
   if (!iso) return '—';
@@ -93,7 +95,7 @@ export default function StrikeManagerPage({ clanTag, clanName, canEdit = true }:
   const [overrides, setOverrides] = useState<ClanOverride[]>([]);
   const [customReasons, setCustomReasons] = useState<ClanCustom[]>([]);
   const [pendingStrikes, setPendingStrikes] = useState<PendingStrike[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [, setLoading] = useState(true);
   const [configLoading, setConfigLoading] = useState(true);
   const [issuing, setIssuing] = useState(false);
   const [confirming, setConfirming] = useState(false);
@@ -125,19 +127,23 @@ export default function StrikeManagerPage({ clanTag, clanName, canEdit = true }:
 
   // Custom override edit state (per-reason pending text/value edits)
   const [customOverrideEdits, setCustomOverrideEdits] = useState<Record<string, { text: string; val: string }>>({});
+  const rosterSigRef = useRef<string | null>(null);
+  const configSigRef = useRef<string | null>(null);
+  const pendingSigRef = useRef<string | null>(null);
 
-  const loadRoster = async () => {
+  const loadRoster = useCallback(async (silent = false): Promise<boolean> => {
     if (!supabase) {
-      setLoading(false);
-      return;
+      if (!silent) setLoading(false);
+      return false;
     }
-    setLoading(true);
+    if (!silent) setLoading(true);
     try {
       const { data: session } = await supabase.auth.getSession();
       const token = session.session?.access_token;
       const headers: Record<string, string> = {};
       if (token) headers.Authorization = `Bearer ${token}`;
       const response = await fetch(`/api/clan-roster?clan_tag=${encodeURIComponent(clanTag)}`, {
+        cache: 'no-store',
         headers,
       });
       const body = (await response.json().catch(() => ({}))) as {
@@ -146,61 +152,75 @@ export default function StrikeManagerPage({ clanTag, clanName, canEdit = true }:
         error?: string;
       };
       if (body.ok && body.players) {
-        setRoster(body.players);
+        return commitIfChanged(rosterSigRef, body.players, setRoster);
       }
+      return false;
     } catch {
-      // ignore
+      return false;
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
-  };
+  }, [clanTag]);
 
-  const loadConfig = async () => {
+  const loadConfig = useCallback(async (silent = false): Promise<boolean> => {
     if (!supabase) {
-      setConfigLoading(false);
-      return;
+      if (!silent) setConfigLoading(false);
+      return false;
     }
-    setConfigLoading(true);
+    if (!silent) setConfigLoading(true);
     try {
       const { data: session } = await supabase.auth.getSession();
       const token = session.session?.access_token;
       const headers: Record<string, string> = {};
       if (token) headers.Authorization = `Bearer ${token}`;
 
-      const vResp = await fetch(`/api/strike-config?type=global`, { headers });
-      const vBody = (await vResp.json()) as { ok?: boolean; reasons?: StrikeReason[] };
-      if (vBody.ok) {
-        setGlobalReasons(vBody.reasons ?? []);
-      }
+      const [vResp, cResp] = await Promise.all([
+        fetch(`/api/strike-config?type=global`, { cache: 'no-store', headers }),
+        fetch(`/api/strike-config?type=clan&clan_tag=${encodeURIComponent(clanTag)}`, { cache: 'no-store', headers }),
+      ]);
+      const vBody = (await vResp.json().catch(() => ({}))) as { ok?: boolean; reasons?: StrikeReason[] };
+      const cBody = (await cResp.json().catch(() => ({}))) as { ok?: boolean; overrides?: ClanOverride[]; custom?: ClanCustom[] };
+      if (!vBody.ok && !cBody.ok) return false;
 
-      const cResp = await fetch(`/api/strike-config?type=clan&clan_tag=${encodeURIComponent(clanTag)}`, { headers });
-      const cBody = (await cResp.json()) as { ok?: boolean; overrides?: ClanOverride[]; custom?: ClanCustom[] };
-      if (cBody.ok) {
-        setOverrides(cBody.overrides ?? []);
-        setCustomReasons(cBody.custom ?? []);
-        // Initialize custom override edit state from existing overrides
-        const edits: Record<string, { text: string; val: string }> = {};
-        (cBody.overrides ?? []).forEach((o) => {
-          if (o.global_reason_id) {
-            edits[o.global_reason_id] = {
-              text: o.custom_reason_text ?? '',
-              val: o.custom_value != null ? String(o.custom_value) : '',
-            };
+      const nextGlobal = vBody.ok ? (vBody.reasons ?? []) : null;
+      const nextOverrides = cBody.ok ? (cBody.overrides ?? []) : null;
+      const nextCustom = cBody.ok ? (cBody.custom ?? []) : null;
+
+      return commitIfChanged(
+        configSigRef,
+        { global: nextGlobal, overrides: nextOverrides, custom: nextCustom },
+        (payload) => {
+          if (payload.global !== null) setGlobalReasons(payload.global);
+          if (payload.overrides !== null) {
+            const ov = payload.overrides;
+            setOverrides(ov);
+            setCustomOverrideEdits((prev) => {
+              const edits: Record<string, { text: string; val: string }> = silent ? { ...prev } : {};
+              ov.forEach((o) => {
+                if (o.global_reason_id && (!silent || !edits[o.global_reason_id])) {
+                  edits[o.global_reason_id] = {
+                    text: o.custom_reason_text ?? '',
+                    val: o.custom_value != null ? String(o.custom_value) : '',
+                  };
+                }
+              });
+              return edits;
+            });
           }
-        });
-        setCustomOverrideEdits(edits);
-      }
+          if (payload.custom !== null) setCustomReasons(payload.custom);
+        }
+      );
     } catch {
-      // ignore
+      return false;
     } finally {
-      setConfigLoading(false);
+      if (!silent) setConfigLoading(false);
     }
-  };
+  }, [clanTag]);
 
-  const loadPending = async (silent = false) => {
+  const loadPending = useCallback(async (silent = false): Promise<boolean> => {
     if (!supabase) {
-      setLoading(false);
-      return;
+      if (!silent) setLoading(false);
+      return false;
     }
     if (!silent) setLoading(true);
     try {
@@ -209,6 +229,7 @@ export default function StrikeManagerPage({ clanTag, clanName, canEdit = true }:
       const headers: Record<string, string> = {};
       if (token) headers.Authorization = `Bearer ${token}`;
       const response = await fetch(`/api/strikes?action=pending&clan_tag=${encodeURIComponent(clanTag)}`, {
+        cache: 'no-store',
         headers,
       });
       const body = (await response.json().catch(() => ({}))) as {
@@ -217,31 +238,59 @@ export default function StrikeManagerPage({ clanTag, clanName, canEdit = true }:
         error?: string;
       };
       if (body.ok && body.strikes) {
-        setPendingStrikes(
-          body.strikes.map((s) => ({
-            id: s.id,
-            player_tag: s.player_tag,
-            player_name: s.player_name,
-            discord_id: s.discord_id,
-            value: s.value,
-            reason: s.reason,
-            note: s.note ?? '',
-            issued_date: s.issued_date,
-          }))
-        );
+        const mapped: PendingStrike[] = body.strikes.map((s) => ({
+          id: s.id,
+          player_tag: s.player_tag,
+          player_name: s.player_name,
+          discord_id: s.discord_id,
+          value: s.value,
+          reason: s.reason,
+          note: s.note ?? '',
+          issued_date: s.issued_date,
+        }));
+        return commitIfChanged(pendingSigRef, mapped, setPendingStrikes);
       }
+      return false;
     } catch {
-      // ignore
+      return false;
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
-  };
+  }, [clanTag]);
+
+  const refreshAllQuietly = useCallback(async (): Promise<boolean> => {
+    const [rChanged, cChanged, pChanged] = await Promise.all([
+      loadRoster(true),
+      loadConfig(true),
+      loadPending(true),
+    ]);
+    return rChanged || cChanged || pChanged;
+  }, [loadRoster, loadConfig, loadPending]);
+
+  const live = useLiveRefresh({
+    onRefresh: refreshAllQuietly,
+    tables: [
+      'strikes_pending',
+      'strikes_confirmed',
+      'clan_players',
+      'strike_reasons_global',
+      'clan_strike_overrides',
+      'clan_strike_custom',
+    ],
+    intervalMs: 20_000,
+    paused: Boolean(editingId) || savingEdit || savingBatch > 0 || confirming || issuing || pendingClear || showPicker,
+    pauseReason: editingId ? 'Auto-refresh paused while editing pending strike' : 'Strike batch action in progress',
+    enabled: Boolean(clanTag),
+  });
 
   useEffect(() => {
-    void loadRoster();
-    void loadConfig();
-    void loadPending();
-  }, [clanTag]);
+    rosterSigRef.current = null;
+    configSigRef.current = null;
+    pendingSigRef.current = null;
+    void Promise.all([loadRoster(false), loadConfig(false), loadPending(false)]).then(() => {
+      live.markUpdated(false);
+    });
+  }, [clanTag, loadRoster, loadConfig, loadPending]);
 
   // Build available reasons for this clan: global reasons (respecting overrides) + custom
   const availableReasons = useMemo(() => {
@@ -357,7 +406,11 @@ export default function StrikeManagerPage({ clanTag, clanName, canEdit = true }:
       setSavingBatch(savingRef.current);
       // Once every in-flight save has landed, reload so rows get real ids (needed for edit/remove)
       // — or disappear if a save failed.
-      if (savingRef.current === 0) await loadPending(true);
+      if (savingRef.current === 0) {
+        await loadPending(true);
+        live.markUpdated(true);
+        notifyTablesChanged(['strikes_pending', 'audit_log'], false);
+      }
     }
   };
 
@@ -388,7 +441,17 @@ export default function StrikeManagerPage({ clanTag, clanName, canEdit = true }:
         return;
       }
     }
-    setPendingStrikes((prev) => prev.filter((_, i) => i !== index));
+    setPendingStrikes((prev) => {
+      const next = prev.filter((_, i) => i !== index);
+      try {
+        pendingSigRef.current = JSON.stringify(next);
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+    live.markUpdated(true);
+    notifyTablesChanged(['strikes_pending', 'audit_log'], false);
   };
 
   const copyMention = async (discordId: string) => {
@@ -444,15 +507,23 @@ export default function StrikeManagerPage({ clanTag, clanName, canEdit = true }:
       });
       const body = (await response.json().catch(() => ({}))) as { ok?: boolean; error?: string };
       if (!response.ok || !body.ok) throw new Error(body.error || 'Failed to save pending strike.');
-      setPendingStrikes((prev) =>
-        prev.map((p) =>
+      setPendingStrikes((prev) => {
+        const next = prev.map((p) =>
           p.id === editingId
             ? { ...p, value: val, reason: editDraft.reason.trim(), note: editDraft.note.trim(), issued_date: editDraft.date }
             : p
-        )
-      );
+        );
+        try {
+          pendingSigRef.current = JSON.stringify(next);
+        } catch {
+          // ignore
+        }
+        return next;
+      });
       setEditingId(null);
       setEditDraft(null);
+      live.markUpdated(true);
+      notifyTablesChanged(['strikes_pending', 'audit_log'], false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save pending strike.');
     } finally {
@@ -508,7 +579,10 @@ export default function StrikeManagerPage({ clanTag, clanName, canEdit = true }:
       if (!body.ok) throw new Error(body.error || 'Failed to confirm strikes.');
       setNotice(`Confirmed ${pendingStrikes.length} strike(s).`);
       setPendingStrikes([]);
-      await loadPending();
+      pendingSigRef.current = JSON.stringify([]);
+      await loadPending(true);
+      live.markUpdated(true);
+      notifyTablesChanged(['strikes_pending', 'strikes_confirmed', 'audit_log'], false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to confirm strikes.');
     } finally {
@@ -545,7 +619,10 @@ export default function StrikeManagerPage({ clanTag, clanName, canEdit = true }:
       if (!response.ok) throw new Error(body.error || `Failed to clear pending strikes (HTTP ${response.status}).`);
       if (!body.ok) throw new Error(body.error || 'Failed to clear pending strikes.');
       setPendingStrikes([]);
-      await loadPending();
+      pendingSigRef.current = JSON.stringify([]);
+      await loadPending(true);
+      live.markUpdated(true);
+      notifyTablesChanged(['strikes_pending', 'audit_log'], false);
       setNotice('Pending strikes cleared.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to clear pending strikes.');
@@ -580,7 +657,9 @@ export default function StrikeManagerPage({ clanTag, clanName, canEdit = true }:
       if (!response.ok) throw new Error(body.error || `Save failed (HTTP ${response.status}).`);
       if (!body.ok) throw new Error(body.error || 'Save failed.');
       setNotice('Strike config saved.');
-      await loadConfig();
+      await loadConfig(true);
+      live.markUpdated(true);
+      notifyTablesChanged(['clan_strike_overrides', 'clan_strike_custom', 'audit_log'], false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Save failed.');
     } finally {
@@ -604,17 +683,7 @@ export default function StrikeManagerPage({ clanTag, clanName, canEdit = true }:
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
-          <button
-            onClick={() => {
-              void loadRoster();
-              void loadConfig();
-              void loadPending();
-            }}
-            disabled={loading}
-            className="astral-btn-ghost" title="Refresh">
-            {loading ? <LoaderCircle className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
-            {loading ? 'Loading...' : 'Refresh'}
-          </button>
+          <LiveRefreshButton live={live} disabled={Boolean(editingId)} />
         </div>
       </div>
 

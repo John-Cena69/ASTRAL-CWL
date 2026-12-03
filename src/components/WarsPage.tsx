@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -12,6 +12,9 @@ import {
   X,
 } from 'lucide-react';
 import { supabase } from '@/supabaseClient';
+import { commitIfChanged, useLiveRefresh } from '@/hooks/useLiveRefresh';
+import { LiveRefreshButton } from '@/components/LiveRefreshButton';
+import { notifyTablesChanged } from '@/lib/liveSync';
 
 interface FamilyWar {
   id: string;
@@ -185,16 +188,21 @@ export default function WarsPage({ canEdit = true }: { canEdit?: boolean }) {
   const [notice, setNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const warsSigRef = useRef<string | null>(null);
 
-  const loadWars = async () => {
+  const loadWars = useCallback(async (silent = false): Promise<boolean> => {
     if (!supabase) {
-      setError('Supabase is not configured. Add the values from .env.local and restart the app.');
-      setLoading(false);
-      return;
+      if (!silent) {
+        setError('Supabase is not configured. Add the values from .env.local and restart the app.');
+        setLoading(false);
+      }
+      return false;
     }
 
-    setLoading(true);
-    setError(null);
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     const [{ data: warRows, error: warError }, { data: clanRows, error: clanError }, { data: settingRow, error: settingError }] = await Promise.all([
       supabase
         .from('family_wars')
@@ -205,16 +213,37 @@ export default function WarsPage({ canEdit = true }: { canEdit?: boolean }) {
     ]);
 
     if (warError || clanError || settingError) {
-      setError(warError?.message || clanError?.message || settingError?.message || 'Could not load wars.');
-      setLoading(false);
-      return;
+      if (!silent) {
+        setError(warError?.message || clanError?.message || settingError?.message || 'Could not load wars.');
+        setLoading(false);
+      }
+      return false;
     }
 
-    setWars((warRows ?? []) as FamilyWar[]);
-    setClans(new Map((clanRows ?? []).map((clan) => [clan.clan_tag, clan])));
-    setSyncState(settingRow?.setting_value === 'High' ? 'High' : 'Low');
-    setLoading(false);
-  };
+    const nextWars = (warRows ?? []) as FamilyWar[];
+    const nextClans = clanRows ?? [];
+    const nextSync: 'Low' | 'High' = settingRow?.setting_value === 'High' ? 'High' : 'Low';
+
+    const changed = commitIfChanged(
+      warsSigRef,
+      { wars: nextWars, clans: nextClans, syncState: nextSync },
+      (payload) => {
+        setWars(payload.wars);
+        setClans(new Map(payload.clans.map((clan) => [clan.clan_tag, clan])));
+        setSyncState(payload.syncState);
+      }
+    );
+    if (!silent) setLoading(false);
+    return changed;
+  }, []);
+
+  const live = useLiveRefresh({
+    onRefresh: () => loadWars(true),
+    tables: ['family_wars', 'family_clans', 'bot_settings'],
+    intervalMs: 20_000,
+    paused: syncing || syncSaving,
+    pauseReason: 'War sync in progress',
+  });
 
   const updateSyncState = async (nextState: 'Low' | 'High') => {
     if (!supabase || nextState === syncState) return;
@@ -263,6 +292,8 @@ export default function WarsPage({ canEdit = true }: { canEdit?: boolean }) {
       if (saved) {
         setSyncState(nextState);
         setNotice(`FWA sync saved as ${nextState} — determinations below update immediately.`);
+        live.markUpdated(true);
+        notifyTablesChanged(['bot_settings', 'audit_log'], false);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Save failed.');
@@ -303,7 +334,9 @@ export default function WarsPage({ canEdit = true }: { canEdit?: boolean }) {
       const detail = `checked ${warSync.checked ?? '?'} clan(s), skipped ${warSync.skipped ?? '?'}${warSync.skipDetail ? ` (${warSync.skipDetail})` : ''}`;
       const errDetail = warSync.errors?.length ? ` Issues: ${warSync.errors.join(' | ').slice(0, 400)}` : '';
       setNotice(`War sync completed: ${warSync.upserted ?? 0} war(s) updated (${detail}).${errDetail}`);
-      await loadWars();
+      await loadWars(true);
+      live.markUpdated(true);
+      notifyTablesChanged(['family_wars', 'filler_accounts', 'bot_settings', 'audit_log'], false);
     } catch (err) {
       setError(syncErrorHint(err));
     } finally {
@@ -312,10 +345,9 @@ export default function WarsPage({ canEdit = true }: { canEdit?: boolean }) {
   };
 
   useEffect(() => {
-    void loadWars();
-    const refreshTimer = window.setInterval(() => void loadWars(), 60_000);
-    return () => window.clearInterval(refreshTimer);
-  }, []);
+    warsSigRef.current = null;
+    void loadWars(false).then(() => live.markUpdated(false));
+  }, [loadWars]);
 
   return (
     <main className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 py-6 pb-16 space-y-6">
@@ -349,9 +381,7 @@ export default function WarsPage({ canEdit = true }: { canEdit?: boolean }) {
               </div>
             )}
           </div>
-          <button onClick={() => void loadWars()} className="astral-btn-ghost" title="Refresh wars">
-            <RefreshCw className="w-4 h-4" /> Refresh
-          </button>
+          <LiveRefreshButton live={live} />
           {canEdit && (
             <button onClick={() => void syncNow()} disabled={syncing} className="astral-btn-ghost" title="Fetch latest wars from the CoC API">
               {syncing ? <LoaderCircle className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
