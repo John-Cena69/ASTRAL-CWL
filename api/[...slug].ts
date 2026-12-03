@@ -891,6 +891,156 @@ async function handleClanRoster(req: { method?: string; url: string; headers: Re
   }
 }
 
+// GET /api/clan-war-roster?clan_tag=#TAG — live CoC war participants ordered by war map position + Discord IDs
+async function handleClanWarRoster(
+  req: { method?: string; url: string; headers: Record<string, string | string[] | undefined> },
+  res: { status: (code: number) => { json: (body: unknown) => void } }
+): Promise<void> {
+  if (req.method !== 'GET') {
+    send(res, 405, { ok: false, error: 'Use GET.' });
+    return;
+  }
+  const q = getQuery(req);
+  const rawTag = (q.clan_tag ?? '').trim();
+  if (!rawTag) {
+    send(res, 400, { ok: false, error: 'Clan tag is required.' });
+    return;
+  }
+  const normTag = (tag: unknown): string => `#${String(tag ?? '').trim().toUpperCase().replace(/^#+/, '')}`;
+
+  try {
+    const supabase = adminClient();
+    const clanTag = await resolveClanTag(supabase, rawTag);
+    if (!await canAccessClanPage(req, clanTag, 'clan_home')) {
+      send(res, 403, { ok: false, error: 'You do not have access to this clan page.' });
+      return;
+    }
+
+    let war;
+    try {
+      war = await getCurrentWar(clanTag);
+    } catch (err) {
+      if (err instanceof PrivateWarLog) {
+        send(res, 403, { ok: false, error: 'This clan’s war log is set to private in Clash of Clans.' });
+        return;
+      }
+      if (err instanceof CocMaintenance) {
+        send(res, 503, { ok: false, error: 'Clash of Clans API is currently under maintenance. Please try again shortly.' });
+        return;
+      }
+      throw err;
+    }
+
+    if (!war) {
+      send(res, 200, {
+        ok: true,
+        in_war: false,
+        fetched_at: new Date().toISOString(),
+        clan_tag: clanTag,
+      });
+      return;
+    }
+
+    const sortedMembers = [...(war.clan.members ?? [])].sort(
+      (a, b) => (a.mapPosition ?? 999) - (b.mapPosition ?? 999)
+    );
+
+    const lookupTags = new Set<string>();
+    for (const m of sortedMembers) {
+      const normalized = normTag(m.tag);
+      lookupTags.add(normalized);
+      lookupTags.add(normalized.slice(1));
+    }
+    const tagList = [...lookupTags];
+
+    // Enrich war participants with cached Discord IDs from clan_players (fallback) + live linked_players
+    const { data: allClanPlayers } =
+      tagList.length > 0
+        ? await supabase
+            .from('clan_players')
+            .select('clan_tag, player_tag, discord_id')
+            .in('player_tag', tagList)
+        : { data: [] as { clan_tag: string; player_tag: string; discord_id: string | null }[] };
+
+    const rosterDiscordByTag = new Map<string, string>();
+    const normClanTag = normTag(clanTag);
+    for (const row of allClanPlayers ?? []) {
+      if (!row.discord_id) continue;
+      const key = normTag(row.player_tag);
+      const id = String(row.discord_id).trim();
+      if (!id) continue;
+      const inThisClan = normTag(row.clan_tag) === normClanTag;
+      if (inThisClan || !rosterDiscordByTag.has(key)) {
+        rosterDiscordByTag.set(key, id);
+      }
+    }
+
+    const linkedDiscordMap = new Map<string, string>();
+    let warning: string | null = null;
+    if (tagList.length > 0) {
+      try {
+        const playerbase = playerbaseAdminClient();
+        for (let i = 0; i < tagList.length; i += 200) {
+          const chunk = tagList.slice(i, i + 200);
+          const { data: linked, error: linkedError } = await playerbase
+            .from('linked_players')
+            .select('player_tag, discord_id')
+            .in('player_tag', chunk);
+          if (linkedError) throw new Error(linkedError.message);
+          for (const item of linked ?? []) {
+            const key = normTag(item.player_tag);
+            const id = item.discord_id != null ? String(item.discord_id).trim() : '';
+            if (id && !linkedDiscordMap.has(key)) linkedDiscordMap.set(key, id);
+          }
+        }
+      } catch (err) {
+        warning = `Live playerbase lookup unavailable (using cached roster Discord IDs): ${err instanceof Error ? err.message : 'unknown error'}`;
+      }
+    }
+
+    const participants = sortedMembers.map((member, index) => {
+      const key = normTag(member.tag);
+      const discordId = linkedDiscordMap.get(key) || rosterDiscordByTag.get(key) || null;
+
+      return {
+        roster_position: index + 1,
+        player_tag: key,
+        player_name: member.name,
+        town_hall: member.townhallLevel ?? null,
+        discord_id: discordId,
+      };
+    });
+
+    send(res, 200, {
+      ok: true,
+      in_war: true,
+      fetched_at: new Date().toISOString(),
+      clan_tag: clanTag,
+      warning,
+      war: {
+        state: war.state,
+        team_size: war.teamSize ?? sortedMembers.length,
+        clan: {
+          tag: war.clan.tag,
+          name: war.clan.name,
+          badge_url: war.clan.badgeUrls?.medium || war.clan.badgeUrls?.small || null,
+        },
+        opponent: {
+          tag: war.opponent.tag,
+          name: war.opponent.name,
+          badge_url: war.opponent.badgeUrls?.medium || war.opponent.badgeUrls?.small || null,
+        },
+      },
+      participants,
+    });
+  } catch (error) {
+    send(res, 500, {
+      ok: false,
+      error: error instanceof Error ? error.message : 'Failed to fetch current war participants.',
+    });
+  }
+}
+
 // POST /api/sync-clan-roster — manual roster sync from CoC API
 // Status/role/name/town hall are validated against the in-game clan roster.
 // Discord IDs are refreshed for EVERY player in the website roster (including
@@ -4435,6 +4585,9 @@ export default async function handler(req: unknown, res: {
         break;
       case 'clan-roster':
         await handleClanRoster(r, res);
+        break;
+      case 'clan-war-roster':
+        await handleClanWarRoster(r, res);
         break;
       case 'sync-clan-roster':
         await handleSyncClanRoster(r, res);

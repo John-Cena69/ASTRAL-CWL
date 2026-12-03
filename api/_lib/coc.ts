@@ -147,23 +147,45 @@ export async function getPlayerProfile(tag: string): Promise<CocPlayerProfile> {
   };
 }
 
+export interface CocWarAttack {
+  attackerTag: string;
+  defenderTag: string;
+  stars: number;
+  destructionPercentage: number;
+  order: number;
+  duration?: number;
+}
+
 export interface CocWar {
   state: string;
+  teamSize?: number;
+  attacksPerMember?: number;
   clan: {
     tag: string;
     name: string;
     badgeUrls?: { medium?: string; large?: string; small?: string };
     stars: number;
     attacks: number;
+    destructionPercentage?: number;
     members?: {
       tag: string;
       name: string;
       mapPosition?: number;
       townhallLevel?: number;
+      attacks?: CocWarAttack[];
+      opponentAttacks?: number;
     }[];
   };
-  opponent: { tag: string; name: string; stars: number; attacks: number };
+  opponent: {
+    tag: string;
+    name: string;
+    badgeUrls?: { medium?: string; large?: string; small?: string };
+    stars: number;
+    attacks: number;
+    destructionPercentage?: number;
+  };
   preparationStartTime?: string;
+  startTime?: string;
   endTime?: string;
 }
 

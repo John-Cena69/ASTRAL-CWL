@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AtSign,
   CopyIcon,
   LoaderCircle,
   Plus,
@@ -9,6 +10,7 @@ import {
   Shield,
   Star,
   Trash2,
+  Users,
   X,
 } from 'lucide-react';
 import { supabase } from '@/supabaseClient';
@@ -17,6 +19,7 @@ import { ROLE_OPTIONS } from '@/types';
 import { commitIfChanged, useLiveRefresh } from '@/hooks/useLiveRefresh';
 import { LiveRefreshButton } from '@/components/LiveRefreshButton';
 import { notifyTablesChanged } from '@/lib/liveSync';
+import ClanWarMentionsPanel from '@/components/ClanWarMentionsPanel';
 
 const ROLE_STYLES: Record<string, string> = {
   Leader: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
@@ -104,6 +107,13 @@ export default function ClanHomePage({ clanTag, clanName, canEdit = true }: Clan
   const resolvedClanTag = clanTag || urlClanTag;
 
   const [players, setPlayers] = useState<ClanRosterPlayer[]>([]);
+  const [activeTab, setActiveTab] = useState<'roster' | 'war-mentions'>('roster');
+  const [warSummary, setWarSummary] = useState<{
+    loaded: boolean;
+    inWar: boolean;
+    total: number;
+    selected: number;
+  }>({ loaded: false, inWar: false, total: 0, selected: 0 });
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [editingMode, setEditingMode] = useState(false);
@@ -174,6 +184,7 @@ export default function ClanHomePage({ clanTag, clanName, canEdit = true }: Clan
     paused: editingMode || saving || syncing || addingPlayer || Boolean(deletingTag) || Boolean(pendingDeleteTag),
     pauseReason: editingMode ? 'Auto-refresh paused while editing roster' : 'Roster action in progress',
     enabled: Boolean(resolvedClanTag),
+    publishGlobal: activeTab === 'roster',
   });
 
   const syncRoster = async () => {
@@ -427,6 +438,7 @@ export default function ClanHomePage({ clanTag, clanName, canEdit = true }: Clan
     playersSigRef.current = null;
     setEditingMode(false);
     setEditingValues({});
+    setWarSummary({ loaded: false, inWar: false, total: 0, selected: 0 });
     void loadRoster({ silent: false }).then(() => live.markUpdated(false));
   }, [resolvedClanTag, loadRoster]);
 
@@ -440,54 +452,119 @@ export default function ClanHomePage({ clanTag, clanName, canEdit = true }: Clan
             <p className="text-xs text-gold-400/80 font-mono">{clanTag}</p>
           </div>
           <p className="mt-1 text-sm text-astral-300/60">
-            Website roster validated against the current in-game roster. Join Date is hidden but drives Days in Clan.
+            {activeTab === 'roster'
+              ? 'Website roster validated against the current in-game roster. Join Date is hidden but drives Days in Clan.'
+              : 'Fetch the live in-game war lineup (#1–#50) on demand and copy mass Discord mentions.'}
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-3 self-start sm:self-auto">
-          <LiveRefreshButton live={live} disabled={editingMode} />
-          {canEdit && (
-            <>
-              <button
-                onClick={() => {
-                  if (editingMode) {
-                    if (Object.keys(editingValues).length > 0) void saveEdits();
-                  } else {
-                    startEdit();
-                  }
-                }}
-                disabled={syncing || saving || players.length === 0}
-                className="astral-btn-primary"
-                title={editingMode ? 'Save all roster changes' : 'Enable roster editing'}
-              >
-                {saving ? <LoaderCircle className="w-4 h-4 animate-spin" /> : editingMode ? <Save className="w-4 h-4" /> : null}
-                {saving ? 'Saving...' : editingMode ? 'Save Changes' : 'Edit'}
-              </button>
-              {editingMode && (
+
+        {activeTab === 'roster' && (
+          <div className="flex flex-wrap items-center gap-3 self-start sm:self-auto">
+            <LiveRefreshButton live={live} disabled={editingMode} />
+            {canEdit && (
+              <>
                 <button
-                  onClick={cancelEdit}
-                  disabled={saving}
-                  className="astral-btn-ghost"
-                  title="Discard roster edits"
+                  onClick={() => {
+                    if (editingMode) {
+                      if (Object.keys(editingValues).length > 0) void saveEdits();
+                    } else {
+                      startEdit();
+                    }
+                  }}
+                  disabled={syncing || saving || players.length === 0}
+                  className="astral-btn-primary"
+                  title={editingMode ? 'Save all roster changes' : 'Enable roster editing'}
                 >
-                  <X className="w-4 h-4" /> Cancel
+                  {saving ? <LoaderCircle className="w-4 h-4 animate-spin" /> : editingMode ? <Save className="w-4 h-4" /> : null}
+                  {saving ? 'Saving...' : editingMode ? 'Save Changes' : 'Edit'}
                 </button>
-              )}
-              <button
-                onClick={() => void syncRoster()}
-                disabled={syncing || editingMode}
-                className="astral-btn-ghost" title="Validate website players against the current CoC roster">
-                {syncing ? <LoaderCircle className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
-                {syncing ? 'Validating...' : 'Validate Roster'}
-              </button>
-              <button
-                onClick={() => setShowAddPlayer((prev) => !prev)}
-                className="astral-btn-primary" title="Add player to roster">
-                <Plus className="w-4 h-4" /> Add Player
-              </button>
-            </>
-          )}
-        </div>
+                {editingMode && (
+                  <button
+                    onClick={cancelEdit}
+                    disabled={saving}
+                    className="astral-btn-ghost"
+                    title="Discard roster edits"
+                  >
+                    <X className="w-4 h-4" /> Cancel
+                  </button>
+                )}
+                <button
+                  onClick={() => void syncRoster()}
+                  disabled={syncing || editingMode}
+                  className="astral-btn-ghost" title="Validate website players against the current CoC roster">
+                  {syncing ? <LoaderCircle className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
+                  {syncing ? 'Validating...' : 'Validate Roster'}
+                </button>
+                <button
+                  onClick={() => setShowAddPlayer((prev) => !prev)}
+                  className="astral-btn-primary" title="Add player to roster">
+                  <Plus className="w-4 h-4" /> Add Player
+                </button>
+              </>
+            )}
+          </div>
+        )}
       </div>
+
+      {/* Sub-Page Switcher within Clan Home: Clan Roster | War Mentions */}
+      <div className="flex flex-wrap items-center gap-2 border-b border-astral-700/30 pb-3">
+        <button
+          type="button"
+          onClick={() => setActiveTab('roster')}
+          className={`inline-flex items-center gap-2.5 px-4 py-2.5 rounded-xl text-sm font-medium border transition ${
+            activeTab === 'roster'
+              ? 'bg-gold-400/15 border-gold-400/45 text-gold-200 shadow-lg shadow-space-950/40'
+              : 'bg-space-900/40 border-astral-700/30 text-astral-300/70 hover:text-white hover:border-astral-600/50'
+          }`}
+        >
+          <Users className="w-4 h-4" />
+          <span>Clan Roster</span>
+          <span className="text-[11px] px-2 py-0.5 rounded-full bg-space-950/60 text-astral-300/75 tabular-nums">
+            {loading ? '…' : `${players.length} members`}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('war-mentions')}
+          className={`inline-flex items-center gap-2.5 px-4 py-2.5 rounded-xl text-sm font-medium border transition ${
+            activeTab === 'war-mentions'
+              ? 'bg-gold-400/15 border-gold-400/45 text-gold-200 shadow-lg shadow-space-950/40'
+              : 'bg-space-900/40 border-astral-700/30 text-astral-300/70 hover:text-white hover:border-astral-600/50'
+          }`}
+        >
+          <AtSign className="w-4 h-4" />
+          <span>War Mentions</span>
+          <span
+            className={`text-[11px] px-2 py-0.5 rounded-full tabular-nums ${
+              warSummary.loaded && warSummary.inWar && warSummary.selected > 0
+                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 font-semibold'
+                : 'bg-space-950/60 text-astral-300/75'
+            }`}
+          >
+            {warSummary.loaded
+              ? warSummary.inWar
+                ? warSummary.selected > 0
+                  ? `${warSummary.selected}/${warSummary.total} selected`
+                  : `${warSummary.total} in war`
+                : 'Not in war'
+              : 'Mass Ping'}
+          </span>
+        </button>
+      </div>
+
+      {/* War Mentions Sub-View (kept mounted per clan so fetched war & selections persist across tab switches) */}
+      <div className={activeTab === 'war-mentions' ? 'block' : 'hidden'}>
+        <ClanWarMentionsPanel
+          key={resolvedClanTag}
+          clanTag={resolvedClanTag}
+          clanName={clanName}
+          onWarSummaryChange={setWarSummary}
+        />
+      </div>
+
+      {activeTab === 'roster' && (
+        <>
 
       {error && (
         <div className="flex items-start gap-3 p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-200">
@@ -665,6 +742,8 @@ export default function ClanHomePage({ clanTag, clanName, canEdit = true }: Clan
             Showing {players.length} member(s)
           </div>
         </div>
+      )}
+        </>
       )}
     </main>
   );
