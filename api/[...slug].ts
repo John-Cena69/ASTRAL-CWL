@@ -311,8 +311,8 @@ function send(res: { status: (code: number) => { json: (body: unknown) => void }
 
 /* ───────────────────── tag helpers ───────────────────── */
 
-// Resolve the exact clan_tag format stored in family_clans (with or without #)
-// Auto-creates the clan in family_clans if not found, ensuring FK safety
+// Resolve the exact clan_tag format stored in family_clans (with or without #).
+// Returns the normalized #TAG if not found, without auto-creating a row in family_clans.
 async function resolveClanTag(supabase: SupabaseClient, inputTag: string): Promise<string> {
   const trimmed = inputTag.trim().toUpperCase();
   const withHash = trimmed.startsWith('#') ? trimmed : `#${trimmed}`;
@@ -322,11 +322,6 @@ async function resolveClanTag(supabase: SupabaseClient, inputTag: string): Promi
   if (a?.clan_tag) return a.clan_tag;
   const { data: b } = await supabase.from('family_clans').select('clan_tag').eq('clan_tag', withoutHash).maybeSingle();
   if (b?.clan_tag) return b.clan_tag;
-  // Auto-create the clan in family_clans so FK constraints are satisfied
-  const { error: insertError } = await supabase
-    .from('family_clans')
-    .insert({ clan_tag: withHash, clan_name: withHash });
-  if (insertError) throw new Error(insertError.message);
   return withHash;
 }
 
@@ -450,6 +445,8 @@ async function handleTrackedClans(req: { method?: string; url: string; headers: 
     try {
       const supabase = adminClient();
       const resolvedTag = await resolveClanTag(supabase, rawTag);
+      const { error: warsError } = await supabase.from('family_wars').delete().eq('clan_tag', resolvedTag);
+      if (warsError) throw new Error(warsError.message);
       const { error } = await supabase.from('family_clans').delete().eq('clan_tag', resolvedTag);
       if (error) throw new Error(error.message);
       send(res, 200, { ok: true, deleted: resolvedTag });
@@ -4218,6 +4215,13 @@ async function handleAuditLog(
       if (pkEntries.length === 0) {
         send(res, 400, { ok: false, error: 'Cannot revert INSERT: row primary key was not recorded.' });
         return;
+      }
+      if (table === 'family_clans' && typeof pk?.clan_tag === 'string') {
+        const { error: warsErr } = await audited.from('family_wars').delete().eq('clan_tag', pk.clan_tag);
+        if (warsErr) {
+          send(res, 500, { ok: false, error: `Revert DELETE failed (family_wars): ${warsErr.message}` });
+          return;
+        }
       }
       let del = audited.from(table).delete();
       for (const [k, v] of pkEntries) del = del.eq(k, v as string);
