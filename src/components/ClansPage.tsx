@@ -2125,7 +2125,7 @@ export default function ClansPage({ canEdit = true }: { canEdit?: boolean }) {
           aria-label="Confirm removal"
         >
           <div
-            className="absolute inset-0 bg-space-950/70 backdrop-blur-sm"
+            className="absolute inset-0 bg-space-950"
             onClick={() => setPendingDelete(null)}
             aria-hidden="true"
           />
