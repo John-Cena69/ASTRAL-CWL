@@ -3552,27 +3552,68 @@ async function handleStrikesConfirmBatch(
     const clanTag = await resolveClanTag(supabase, clanTagRaw);
     const now = new Date().toISOString();
     const confirmedBy = String(body.confirmed_by ?? '');
-    const rows = strikes.map((s: Record<string, unknown>) => ({
-      clan_tag: clanTag,
-      player_tag: String(s.player_tag ?? ''),
-      player_name: String(s.player_name ?? ''),
-      discord_id: String(s.discord_id ?? '') || null,
-      value: Number(s.value ?? 0),
-      reason: String(s.reason ?? ''),
-      note: String(s.note ?? '') || null,
-      issued_date: String(s.issued_date ?? now),
-      confirmed_date: now,
-      confirmed_by: confirmedBy,
-      is_active: true,
-      season: null,
-      created_at: now,
-      updated_at: now,
-    }));
+    const normTag = (tag: unknown): string => `#${String(tag ?? '').trim().toUpperCase().replace(/^#+/, '')}`;
+
+    // Backfill missing Discord IDs from linked_players if any staged strike had none
+    const missingTags = new Set<string>();
+    for (const s of strikes as Record<string, unknown>[]) {
+      if (!String(s.discord_id ?? '').trim() && s.player_tag) {
+        const n = normTag(s.player_tag);
+        missingTags.add(n);
+        missingTags.add(n.slice(1));
+      }
+    }
+    const resolvedDiscordByTag = new Map<string, string>();
+    if (missingTags.size > 0) {
+      try {
+        const playerbase = playerbaseAdminClient();
+        const list = [...missingTags];
+        for (let i = 0; i < list.length; i += 200) {
+          const { data: linked } = await playerbase
+            .from('linked_players')
+            .select('player_tag, discord_id')
+            .in('player_tag', list.slice(i, i + 200));
+          for (const item of linked ?? []) {
+            const key = normTag(item.player_tag);
+            const id = item.discord_id != null ? String(item.discord_id).trim() : '';
+            if (id && !resolvedDiscordByTag.has(key)) resolvedDiscordByTag.set(key, id);
+          }
+        }
+      } catch {
+        // ignore if playerbase unavailable
+      }
+    }
+
+    const rows = (strikes as Record<string, unknown>[]).map((s) => {
+      const pTag = String(s.player_tag ?? '');
+      const existingDiscord = String(s.discord_id ?? '').trim();
+      const discordId = existingDiscord || resolvedDiscordByTag.get(normTag(pTag)) || null;
+      return {
+        clan_tag: clanTag,
+        player_tag: pTag,
+        player_name: String(s.player_name ?? ''),
+        discord_id: discordId,
+        value: Number(s.value ?? 0),
+        reason: String(s.reason ?? ''),
+        note: String(s.note ?? '') || null,
+        issued_date: String(s.issued_date ?? now),
+        confirmed_date: now,
+        confirmed_by: confirmedBy,
+        is_active: true,
+        season: null,
+        created_at: now,
+        updated_at: now,
+      };
+    });
     const { error } = await supabase.from('strikes_confirmed').insert(rows);
     if (error) throw new Error(error.message);
     // Also delete from pending strikes for this clan since they are now confirmed
     await supabase.from('strikes_pending').delete().eq('clan_tag', clanTag);
-    send(res, 200, { ok: true, confirmed: rows.length });
+    send(res, 200, {
+      ok: true,
+      confirmed: rows.length,
+      discord_by_tag: Object.fromEntries(resolvedDiscordByTag.entries()),
+    });
   } catch (error) {
     send(res, 500, { ok: false, error: error instanceof Error ? error.message : 'Confirm batch failed.' });
   }
