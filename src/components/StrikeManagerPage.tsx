@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertCircle,
+  AlignJustify,
+  AtSign,
   Check,
   Copy,
+  List,
   LoaderCircle,
   Pencil,
   Plus,
@@ -10,6 +14,8 @@ import {
   Shield,
   Star,
   Trash2,
+  UserX,
+  WrapText,
   X,
   UserPlus,
 } from 'lucide-react';
@@ -83,6 +89,506 @@ interface PendingStrike {
   issued_date: string;
 }
 
+interface StrikeMentionPrefs {
+  layout: 'per_line' | 'single_line';
+  usePointer: boolean;
+  includeName: boolean;
+  includeStrikeDetails: boolean;
+  dedupeDiscordIds: boolean;
+}
+
+const STRIKE_MENTION_PREFS_KEY = 'astral.strikeMentions.formatPrefs.v1';
+const DISCORD_SAFE_CHAR_LIMIT = 1950;
+
+const DEFAULT_STRIKE_MENTION_PREFS: StrikeMentionPrefs = {
+  layout: 'per_line',
+  usePointer: true,
+  includeName: true,
+  includeStrikeDetails: false,
+  dedupeDiscordIds: true,
+};
+
+function loadStrikeMentionPrefs(): StrikeMentionPrefs {
+  try {
+    const raw = localStorage.getItem(STRIKE_MENTION_PREFS_KEY);
+    if (!raw) return DEFAULT_STRIKE_MENTION_PREFS;
+    const parsed = JSON.parse(raw) as Partial<StrikeMentionPrefs>;
+    return {
+      layout: parsed.layout === 'single_line' ? 'single_line' : 'per_line',
+      usePointer: parsed.usePointer !== false,
+      includeName: parsed.includeName !== false,
+      includeStrikeDetails: Boolean(parsed.includeStrikeDetails),
+      dedupeDiscordIds: parsed.dedupeDiscordIds !== false,
+    };
+  } catch {
+    return DEFAULT_STRIKE_MENTION_PREFS;
+  }
+}
+
+function cleanDiscordId(raw: string | null | undefined): string {
+  if (!raw) return '';
+  return raw.trim().replace(/^<@!?/, '').replace(/>$/, '').trim();
+}
+
+function splitDiscordSafeChunks(text: string, maxLen = DISCORD_SAFE_CHAR_LIMIT): string[] {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+  if (trimmed.length <= maxLen) return [trimmed];
+
+  const delimiter = trimmed.includes('\n') ? '\n' : ' ';
+  const parts = trimmed.split(delimiter);
+  const chunks: string[] = [];
+  let current = '';
+
+  for (const part of parts) {
+    if (!part) continue;
+    const candidate = current ? `${current}${delimiter}${part}` : part;
+    if (candidate.length <= maxLen) {
+      current = candidate;
+    } else {
+      if (current) chunks.push(current);
+      current = part.slice(0, maxLen);
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
+
+interface ConfirmedMentionsModalProps {
+  strikes: PendingStrike[];
+  onClose: () => void;
+}
+
+function ConfirmedStrikeMentionsModal({ strikes, onClose }: ConfirmedMentionsModalProps) {
+  const [prefs, setPrefs] = useState<StrikeMentionPrefs>(loadStrikeMentionPrefs);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onCloseRef.current();
+    };
+    document.addEventListener('keydown', onKey);
+    const { body, documentElement } = document;
+    const prevOverflow = body.style.overflow;
+    const prevPadding = body.style.paddingRight;
+    const scrollbarWidth = window.innerWidth - documentElement.clientWidth;
+    body.style.overflow = 'hidden';
+    if (scrollbarWidth > 0) body.style.paddingRight = `${scrollbarWidth}px`;
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      body.style.overflow = prevOverflow;
+      body.style.paddingRight = prevPadding;
+    };
+  }, []);
+
+  const updatePrefs = (patch: Partial<StrikeMentionPrefs>) => {
+    setPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      try {
+        localStorage.setItem(STRIKE_MENTION_PREFS_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage failure
+      }
+      return next;
+    });
+  };
+
+  // Deduplicate identical player_tag rows while keeping all strikes received by that player
+  const byPlayerTag = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        player_tag: string;
+        player_name: string;
+        discord_id: string;
+        strikes: PendingStrike[];
+      }
+    >();
+    for (const s of strikes) {
+      const key = s.player_tag.trim().toUpperCase();
+      const id = cleanDiscordId(s.discord_id);
+      const existing = map.get(key);
+      if (existing) {
+        existing.strikes.push(s);
+        if (!existing.discord_id && id) existing.discord_id = id;
+      } else {
+        map.set(key, {
+          player_tag: s.player_tag,
+          player_name: s.player_name,
+          discord_id: id,
+          strikes: [s],
+        });
+      }
+    }
+    return [...map.values()];
+  }, [strikes]);
+
+  const linkedPlayers = useMemo(
+    () => byPlayerTag.filter((p) => Boolean(p.discord_id)),
+    [byPlayerTag]
+  );
+
+  const unlinkedPlayers = useMemo(
+    () => byPlayerTag.filter((p) => !p.discord_id),
+    [byPlayerTag]
+  );
+
+  const formattedOutput = useMemo(() => {
+    if (linkedPlayers.length === 0) return '';
+    const { layout, usePointer, includeName, includeStrikeDetails, dedupeDiscordIds } = prefs;
+    const prefix = layout === 'per_line' && usePointer ? '- ' : '';
+
+    const formatStrikeDetail = (items: PendingStrike[]): string => {
+      return items
+        .map((st) => {
+          const v = st.value === 0 ? 'Warning' : st.value > 0 ? `+${st.value}` : `${st.value}`;
+          return st.reason ? `${v}: ${st.reason}` : v;
+        })
+        .join(', ');
+    };
+
+    const lines: string[] = [];
+    if (dedupeDiscordIds) {
+      const byDiscord = new Map<string, typeof linkedPlayers>();
+      for (const p of linkedPlayers) {
+        const list = byDiscord.get(p.discord_id);
+        if (list) list.push(p);
+        else byDiscord.set(p.discord_id, [p]);
+      }
+
+      for (const [discordId, accounts] of byDiscord.entries()) {
+        const parts = [`${prefix}<@${discordId}>`];
+        if (includeName) {
+          parts.push(accounts.map((a) => `[${a.player_name}]`).join(' '));
+        }
+        if (includeStrikeDetails) {
+          const allStrikes = accounts.flatMap((a) => a.strikes);
+          parts.push(`(${formatStrikeDetail(allStrikes)})`);
+        }
+        lines.push(parts.join(' '));
+      }
+    } else {
+      for (const account of linkedPlayers) {
+        const parts = [`${prefix}<@${account.discord_id}>`];
+        if (includeName) {
+          parts.push(`[${account.player_name}]`);
+        }
+        if (includeStrikeDetails) {
+          parts.push(`(${formatStrikeDetail(account.strikes)})`);
+        }
+        lines.push(parts.join(' '));
+      }
+    }
+
+    return lines.join(layout === 'per_line' ? '\n' : ' ');
+  }, [linkedPlayers, prefs]);
+
+  const chunks = useMemo(() => splitDiscordSafeChunks(formattedOutput), [formattedOutput]);
+
+  const uniqueDiscordCount = useMemo(() => {
+    const ids = new Set(linkedPlayers.map((p) => p.discord_id));
+    return ids.size;
+  }, [linkedPlayers]);
+
+  const mentionCount = prefs.dedupeDiscordIds ? uniqueDiscordCount : linkedPlayers.length;
+
+  const copyText = async (text: string, key: string) => {
+    if (!text.trim()) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      window.setTimeout(() => {
+        setCopiedKey((cur) => (cur === key ? null : cur));
+      }, 1800);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Copy confirmed strike mentions"
+    >
+      <div
+        className="absolute inset-0 bg-space-950/75 backdrop-blur-sm"
+        onClick={onClose}
+        aria-hidden="true"
+      />
+
+      <div className="relative flex flex-col w-full max-w-lg max-h-[90vh] bg-space-800 border border-gold-400/35 rounded-2xl shadow-2xl shadow-space-950 overflow-hidden">
+        {/* Modal Header */}
+        <div className="flex items-center justify-between gap-3 px-5 pt-5 pb-4 border-b border-astral-700/30 bg-gradient-to-r from-emerald-500/10 via-space-800 to-space-800">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-400/35 flex items-center justify-center shrink-0">
+              <AtSign className="w-5 h-5 text-emerald-300" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="font-display text-lg font-bold text-white truncate">
+                Strikes Confirmed — Copy Mentions
+              </h3>
+              <p className="text-xs text-astral-300/70">
+                {strikes.length} strike{strikes.length === 1 ? '' : 's'} across {byPlayerTag.length} player
+                {byPlayerTag.length === 1 ? '' : 's'} · {mentionCount} Discord mention
+                {mentionCount === 1 ? '' : 's'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-2 text-astral-300/70 hover:text-white hover:bg-white/5 rounded-lg transition"
+            aria-label="Close popup"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Modal Body */}
+        <div className="flex-1 overflow-y-auto overscroll-contain p-5 space-y-4">
+          {/* 1. Line Style */}
+          <div className="space-y-1.5">
+            <span className="block text-[11px] font-semibold uppercase tracking-wider text-astral-300/60">
+              Line Style
+            </span>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => updatePrefs({ layout: 'per_line' })}
+                className={`flex items-center gap-2 rounded-xl border px-3 py-2.5 text-left transition ${
+                  prefs.layout === 'per_line'
+                    ? 'border-gold-400/55 bg-gold-500/15 text-white'
+                    : 'border-astral-700/40 bg-space-900/60 text-astral-200 hover:text-white'
+                }`}
+              >
+                <AlignJustify className="w-4 h-4 text-gold-300 shrink-0" />
+                <div>
+                  <span className="block text-xs font-semibold">Unique Line</span>
+                  <span className="block text-[11px] text-astral-300/60">One mention per line</span>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => updatePrefs({ layout: 'single_line' })}
+                className={`flex items-center gap-2 rounded-xl border px-3 py-2.5 text-left transition ${
+                  prefs.layout === 'single_line'
+                    ? 'border-gold-400/55 bg-gold-500/15 text-white'
+                    : 'border-astral-700/40 bg-space-900/60 text-astral-200 hover:text-white'
+                }`}
+              >
+                <WrapText className="w-4 h-4 text-gold-300 shrink-0" />
+                <div>
+                  <span className="block text-xs font-semibold">Single Line</span>
+                  <span className="block text-[11px] text-astral-300/60">Space-separated</span>
+                </div>
+              </button>
+            </div>
+          </div>
+
+          {/* 2. Format Options */}
+          <div className="space-y-1.5">
+            <span className="block text-[11px] font-semibold uppercase tracking-wider text-astral-300/60">
+              Format Options
+            </span>
+
+            <div className="grid sm:grid-cols-2 gap-2">
+              <label
+                className={`flex items-center justify-between gap-2.5 rounded-xl border px-3 py-2.5 cursor-pointer select-none transition ${
+                  prefs.layout === 'per_line' && prefs.usePointer
+                    ? 'border-gold-400/45 bg-gold-500/10'
+                    : 'border-astral-700/35 bg-space-900/50 hover:border-astral-600/50'
+                }`}
+              >
+                <div className="min-w-0">
+                  <span className="flex items-center gap-1.5 text-xs font-medium text-white">
+                    <List className="w-3.5 h-3.5 text-gold-300 shrink-0" />
+                    Pointer (<span className="font-mono text-gold-300">-</span>)
+                  </span>
+                  <span className="block font-mono text-[11px] text-astral-300/60 mt-0.5 truncate">
+                    - &lt;@ID&gt;
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={prefs.layout === 'per_line' && prefs.usePointer}
+                  onChange={(e) => {
+                    if (e.target.checked) {
+                      updatePrefs({ layout: 'per_line', usePointer: true });
+                    } else {
+                      updatePrefs({ usePointer: false });
+                    }
+                  }}
+                  className="h-4 w-4 rounded accent-gold-400 shrink-0"
+                />
+              </label>
+
+              <label
+                className={`flex items-center justify-between gap-2.5 rounded-xl border px-3 py-2.5 cursor-pointer select-none transition ${
+                  prefs.includeName
+                    ? 'border-gold-400/45 bg-gold-500/10'
+                    : 'border-astral-700/35 bg-space-900/50 hover:border-astral-600/50'
+                }`}
+              >
+                <div className="min-w-0">
+                  <span className="block text-xs font-medium text-white">
+                    Player Name <span className="font-mono text-gold-300">[name]</span>
+                  </span>
+                  <span className="block font-mono text-[11px] text-astral-300/60 mt-0.5 truncate">
+                    &lt;@ID&gt; [name]
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={prefs.includeName}
+                  onChange={(e) => updatePrefs({ includeName: e.target.checked })}
+                  className="h-4 w-4 rounded accent-gold-400 shrink-0"
+                />
+              </label>
+
+              <label
+                className={`flex items-center justify-between gap-2.5 rounded-xl border px-3 py-2.5 cursor-pointer select-none transition ${
+                  prefs.includeStrikeDetails
+                    ? 'border-gold-400/45 bg-gold-500/10'
+                    : 'border-astral-700/35 bg-space-900/50 hover:border-astral-600/50'
+                }`}
+              >
+                <div className="min-w-0">
+                  <span className="block text-xs font-medium text-white">Strike Reason</span>
+                  <span className="block font-mono text-[11px] text-astral-300/60 mt-0.5 truncate">
+                    (+1: Reason)
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={prefs.includeStrikeDetails}
+                  onChange={(e) => updatePrefs({ includeStrikeDetails: e.target.checked })}
+                  className="h-4 w-4 rounded accent-gold-400 shrink-0"
+                />
+              </label>
+
+              <label
+                className={`flex items-center justify-between gap-2.5 rounded-xl border px-3 py-2.5 cursor-pointer select-none transition ${
+                  prefs.dedupeDiscordIds
+                    ? 'border-astral-500/40 bg-astral-500/10'
+                    : 'border-astral-700/35 bg-space-900/50 hover:border-astral-600/50'
+                }`}
+              >
+                <div className="min-w-0">
+                  <span className="block text-xs font-medium text-white">Merge Duplicate IDs</span>
+                  <span className="block text-[11px] text-astral-300/60 mt-0.5 truncate">
+                    Group multi-accounts
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={prefs.dedupeDiscordIds}
+                  onChange={(e) => updatePrefs({ dedupeDiscordIds: e.target.checked })}
+                  className="h-4 w-4 rounded accent-gold-400 shrink-0"
+                />
+              </label>
+            </div>
+          </div>
+
+          {/* 3. Live Preview */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-[11px] text-astral-300/60">
+              <span className="font-semibold uppercase tracking-wider">Preview</span>
+              <span className="font-mono tabular-nums">
+                {formattedOutput.length.toLocaleString()} / 2,000 chars
+              </span>
+            </div>
+            <pre className="min-h-[5.5rem] max-h-52 overflow-y-auto rounded-xl bg-space-950/90 border border-astral-700/40 p-3.5 font-mono text-xs text-astral-100 whitespace-pre-wrap break-all leading-relaxed">
+              {formattedOutput || 'None of the confirmed players have a linked Discord ID.'}
+            </pre>
+          </div>
+
+          {unlinkedPlayers.length > 0 && (
+            <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200 flex items-start gap-2.5">
+              <UserX className="w-4 h-4 shrink-0 mt-0.5" />
+              <div className="min-w-0 flex-1">
+                <span className="font-semibold">
+                  {unlinkedPlayers.length} player{unlinkedPlayers.length === 1 ? ' has' : 's have'} no linked Discord ID:
+                </span>{' '}
+                <span className="text-amber-200/80">
+                  {unlinkedPlayers.map((p) => `[${p.player_name}]`).join(', ')}
+                </span>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Modal Footer */}
+        <div className="px-5 py-4 border-t border-astral-700/30 bg-space-900/50 flex flex-wrap items-center justify-end gap-2.5">
+          <button type="button" onClick={onClose} className="astral-btn-ghost text-xs sm:text-sm">
+            Done
+          </button>
+
+          {chunks.length <= 1 ? (
+            <button
+              type="button"
+              disabled={!formattedOutput.trim()}
+              onClick={() => void copyText(formattedOutput, 'copy-all')}
+              className={`astral-btn-primary text-xs sm:text-sm px-5 disabled:opacity-40 disabled:cursor-not-allowed ${
+                copiedKey === 'copy-all' ? '!from-emerald-600 !to-emerald-500 shadow-emerald-950/60' : ''
+              }`}
+            >
+              {copiedKey === 'copy-all' ? (
+                <>
+                  <Check className="w-4 h-4" />
+                  <span>Copied Mentions!</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-4 h-4" />
+                  <span>
+                    {mentionCount > 0
+                      ? `Copy ${mentionCount} Mention${mentionCount === 1 ? '' : 's'}`
+                      : 'Copy Mentions'}
+                  </span>
+                </>
+              )}
+            </button>
+          ) : (
+            chunks.map((chunk, idx) => {
+              const key = `chunk-${idx}`;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => void copyText(chunk, key)}
+                  className={`astral-btn-primary text-xs px-4 ${
+                    copiedKey === key ? '!from-emerald-600 !to-emerald-500' : ''
+                  }`}
+                >
+                  {copiedKey === key ? (
+                    <>
+                      <Check className="w-3.5 h-3.5" />
+                      <span>Copied {idx + 1}!</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>
+                        Copy Part {idx + 1}/{chunks.length}
+                      </span>
+                    </>
+                  )}
+                </button>
+              );
+            })
+          )}
+        </div>
+      </div>
+    </div>,
+    document.body
+  );
+}
+
 interface StrikeManagerPageProps {
   clanTag: string;
   clanName: string;
@@ -102,6 +608,8 @@ export default function StrikeManagerPage({ clanTag, clanName, canEdit = true }:
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [pendingClear, setPendingClear] = useState(false);
+  const [confirmedMentionsBatch, setConfirmedMentionsBatch] = useState<PendingStrike[] | null>(null);
+  const [lastConfirmedBatch, setLastConfirmedBatch] = useState<PendingStrike[] | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
@@ -278,7 +786,15 @@ export default function StrikeManagerPage({ clanTag, clanName, canEdit = true }:
       'clan_strike_custom',
     ],
     intervalMs: 20_000,
-    paused: Boolean(editingId) || savingEdit || savingBatch > 0 || confirming || issuing || pendingClear || showPicker,
+    paused:
+      Boolean(editingId) ||
+      savingEdit ||
+      savingBatch > 0 ||
+      confirming ||
+      issuing ||
+      pendingClear ||
+      showPicker ||
+      Boolean(confirmedMentionsBatch),
     pauseReason: editingId ? 'Auto-refresh paused while editing pending strike' : 'Strike batch action in progress',
     enabled: Boolean(clanTag),
   });
@@ -287,6 +803,8 @@ export default function StrikeManagerPage({ clanTag, clanName, canEdit = true }:
     rosterSigRef.current = null;
     configSigRef.current = null;
     pendingSigRef.current = null;
+    setConfirmedMentionsBatch(null);
+    setLastConfirmedBatch(null);
     void Promise.all([loadRoster(false), loadConfig(false), loadPending(false)]).then(() => {
       live.markUpdated(false);
     });
@@ -574,10 +1092,28 @@ export default function StrikeManagerPage({ clanTag, clanName, canEdit = true }:
       const body = (await response.json().catch(() => ({}))) as {
         ok?: boolean;
         error?: string;
+        discord_by_tag?: Record<string, string>;
       };
       if (!response.ok) throw new Error(body.error || `Failed to confirm strikes (HTTP ${response.status}).`);
       if (!body.ok) throw new Error(body.error || 'Failed to confirm strikes.');
+
+      const rosterDiscordByTag = new Map(
+        roster
+          .filter((r) => Boolean(r.discord_id))
+          .map((r) => [`#${r.player_tag.trim().toUpperCase().replace(/^#+/, '')}`, r.discord_id!])
+      );
+      const serverDiscordMap = body.discord_by_tag ?? {};
+      const confirmedSnapshot = pendingStrikes.map((s) => {
+        const norm = `#${s.player_tag.trim().toUpperCase().replace(/^#+/, '')}`;
+        return {
+          ...s,
+          discord_id: s.discord_id || serverDiscordMap[norm] || rosterDiscordByTag.get(norm) || null,
+        };
+      });
+
       setNotice(`Confirmed ${pendingStrikes.length} strike(s).`);
+      setLastConfirmedBatch(confirmedSnapshot);
+      setConfirmedMentionsBatch(confirmedSnapshot);
       setPendingStrikes([]);
       pendingSigRef.current = JSON.stringify([]);
       await loadPending(true);
@@ -704,9 +1240,19 @@ export default function StrikeManagerPage({ clanTag, clanName, canEdit = true }:
       )}
 
       {notice && !error && (
-        <div className="flex items-start gap-3 p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-200">
-          <Star className="w-5 h-5 flex-shrink-0 mt-0.5" />
-          <p className="text-sm flex-1">{notice}</p>
+        <div className="flex items-center gap-3 p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-200 flex-wrap">
+          <Star className="w-5 h-5 flex-shrink-0" />
+          <p className="text-sm flex-1 min-w-[12rem]">{notice}</p>
+          {notice.startsWith('Confirmed ') && lastConfirmedBatch && lastConfirmedBatch.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setConfirmedMentionsBatch(lastConfirmedBatch)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/40 bg-emerald-500/15 hover:bg-emerald-500/25 px-3 py-1.5 text-xs font-semibold text-emerald-100 transition shrink-0"
+            >
+              <AtSign className="w-3.5 h-3.5" />
+              Copy Mentions
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setNotice(null)}
@@ -717,6 +1263,13 @@ export default function StrikeManagerPage({ clanTag, clanName, canEdit = true }:
             <X className="w-4 h-4" />
           </button>
         </div>
+      )}
+
+      {confirmedMentionsBatch && (
+        <ConfirmedStrikeMentionsModal
+          strikes={confirmedMentionsBatch}
+          onClose={() => setConfirmedMentionsBatch(null)}
+        />
       )}
 
       {/* === Issue Strike Batch Form === */}
